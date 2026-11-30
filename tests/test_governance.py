@@ -6,7 +6,7 @@ ADR-008). Pure-function tests -- no storage/worker involved; the end-to-end
 
 from datetime import datetime, timezone
 
-from core.governance import apply_capture_mode
+from core.governance import apply_capture_mode, governed_request_payload
 from schemas.claims import ClaimVerdict, ClaimVerification, RationaleCode, TextStatus
 from schemas.policy import CaptureMode
 from schemas.verification import (
@@ -15,9 +15,23 @@ from schemas.verification import (
     ResultStatus,
     Severity,
     VerificationMode,
+    VerificationRequest,
     VerificationResult,
     Violation,
 )
+
+
+def test_metadata_governance_preserves_application_context_revision() -> None:
+    request = VerificationRequest(
+        request_id="req-1",
+        project_id="proj-a",
+        application_id="app-a",
+        question="Question?",
+        answer="Answer.",
+        application_context_version="ctx-2026.11",
+    )
+    payload = governed_request_payload(request, CaptureMode.METADATA_ONLY)
+    assert payload["application_context_version"] == "ctx-2026.11"
 
 
 def _claim(claim_id: str = "c1") -> ClaimVerification:

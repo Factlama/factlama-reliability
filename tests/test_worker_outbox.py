@@ -39,7 +39,9 @@ def _attempt(
 
 
 def _result(
-    attempts: list[Attempt], status: ResultStatus = ResultStatus.COMPLETED
+    attempts: list[Attempt],
+    status: ResultStatus = ResultStatus.COMPLETED,
+    application_context_version: str | None = None,
 ) -> VerificationResult:
     now = datetime.now(timezone.utc)
     kwargs: dict = {}
@@ -76,6 +78,7 @@ def _result(
             evaluator_version="0.1",
             mode=VerificationMode.STANDARD,
             routing_profile_version="standard-0.1",
+            application_context_version=application_context_version,
             started_at=now,
             completed_at=now,
             attempts=attempts,
@@ -85,6 +88,12 @@ def _result(
 
 
 class TestBuildOutboxEvent:
+    def test_application_context_version_is_projected(self) -> None:
+        event = build_outbox_event(
+            _result([_attempt("class-a")], application_context_version="ctx-2026.11")
+        )
+        assert event.application_context_version == "ctx-2026.11"
+
     def test_single_completed_attempt_reports_its_own_calibration_class(self) -> None:
         result = _result([_attempt("class-a")])
         event = build_outbox_event(result)

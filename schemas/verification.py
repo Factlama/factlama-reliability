@@ -189,6 +189,9 @@ class Provenance(BaseModel):
     policy_version: str | None = None
     mode: VerificationMode
     routing_profile_version: str
+    application_context_version: str | None = Field(
+        None, description="Application generation-context revision supplied with the request"
+    )
     started_at: datetime
     completed_at: datetime
     attempts: list[Attempt] = Field(default_factory=list)
@@ -234,10 +237,16 @@ class VerificationRequest(BaseModel):
     schema_version: str = Field(default="0.1", description="Schema version for compatibility")
     request_id: str = Field(..., description="Unique verification request ID")
     project_id: str = Field(
-        ..., description="Client-supplied project ID, authorized within tenant scope"
+        ...,
+        min_length=1,
+        max_length=128,
+        description="Client-supplied project ID, authorized within tenant scope",
     )
     application_id: str = Field(
-        ..., description="Client-supplied application ID, authorized within tenant scope"
+        ...,
+        min_length=1,
+        max_length=128,
+        description="Client-supplied application ID, authorized within tenant scope",
     )
     question: str | None = Field(None, description="User task/question")
     answer: str = Field(..., min_length=1, description="AI-generated answer to verify")
@@ -276,6 +285,13 @@ class VerificationRequest(BaseModel):
     )
     model: str | None = Field(None, description="Model that produced the answer being verified")
     prompt_version: str | None = Field(None, description="Prompt version that produced the answer")
+    application_context_version: str | None = Field(
+        None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+        description="Opaque application generation-context revision, independent of prompt_version",
+    )
     metadata: dict[str, Any] = Field(default_factory=dict, description="Application metadata")
 
     @model_validator(mode="before")
@@ -289,6 +305,18 @@ class VerificationRequest(BaseModel):
                 "VerificationRequest must not carry tenant_id; tenant identity comes "
                 "from authenticated ingress context, never a client-supplied field"
             )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_null_application_context_version(cls, data: Any) -> Any:
+        """Omission means an older caller has no revision; explicit null is invalid."""
+        if (
+            isinstance(data, dict)
+            and "application_context_version" in data
+            and data["application_context_version"] is None
+        ):
+            raise ValueError("application_context_version must be omitted or a revision ID")
         return data
 
     @model_validator(mode="after")

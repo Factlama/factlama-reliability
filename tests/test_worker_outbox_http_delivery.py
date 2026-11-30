@@ -13,8 +13,12 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from schemas.verification import OverallVerdict, ResultStatus, Usage
+from core.verifier import Verifier
+from schemas.verification import OverallVerdict, ResultStatus, Usage, VerificationRequest
 from storage.models import ClaimFinding, ClaimSummary, OutboxEvent
+from storage.postgres.backend import _dict_to_outbox_event, _outbox_event_to_dict
+from tests.test_wire_output_schema import _assert_valid, _reliability_event_validator
+from worker.outbox import build_outbox_event
 from worker.outbox_http_delivery import (
     INGRESS_PATH,
     HttpOutboxDeliveryError,
@@ -35,6 +39,8 @@ def _event(event_id: str = "event-1") -> OutboxEvent:
         event_id=event_id,
         tenant_id="tenant-a",
         evaluation_id="eval-1",
+        project_id="project-a",
+        application_id="app-a",
         occurred_at=datetime(2026, 10, 16, 12, 0, 0, tzinfo=timezone.utc),
         status=ResultStatus.COMPLETED.value,
         verdict=OverallVerdict.PASS.value,
@@ -57,12 +63,67 @@ def test_wire_json_matches_reliability_event_shape() -> None:
     assert body["occurred_at"] == "2026-10-16T12:00:00Z"
     assert body["status"] == "COMPLETED"
     assert body["verdict"] == "PASS"
-    # Unset optional fields (project_id, trace_id, ...) are omitted, not null.
-    assert "project_id" not in body
+    # Unset optional fields are omitted; the event fixture is scoped so the
+    # ADR-026 context revision field is contract-valid when present.
+    assert body["project_id"] == "project-a"
+    assert body["application_id"] == "app-a"
     assert "trace_id" not in body
     # ADR-022: `usage_summary`'s own unknown-cost leaves are likewise
     # omitted rather than nulled -- the schema types them number/string.
     assert "amount" not in body["usage_summary"]["cost"]
+    assert "application_context_version" not in body
+
+
+def test_application_context_version_is_delivered_when_known() -> None:
+    result = Verifier().verify(
+        VerificationRequest(
+            request_id="req-context-wire",
+            project_id="project-a",
+            application_id="app-a",
+            question="What does the evidence say?",
+            answer="The answer is supported.",
+            application_context_version="ctx-2026.11",
+        ),
+        tenant_id="tenant-a",
+    )
+    event = build_outbox_event(result)
+    body = event_to_reliability_event_json(event)
+    _assert_valid(_reliability_event_validator(), body)
+    assert body["application_context_version"] == "ctx-2026.11"
+    assert _dict_to_outbox_event(_outbox_event_to_dict(event)).application_context_version == (
+        "ctx-2026.11"
+    )
+
+
+def test_legacy_prefixed_outbox_ids_are_normalized_for_collector() -> None:
+    old_sync = replace(
+        _event(),
+        trace_id=f"trace_{'a' * 32}",
+        span_id=f"span_{'b' * 16}",
+        application_context_version="ctx-2026.11",
+    )
+    body = event_to_reliability_event_json(old_sync)
+    _assert_valid(_reliability_event_validator(), body)
+    assert body["trace_id"] == "a" * 32
+    assert body["span_id"] == "b" * 16
+    assert body["application_context_version"] == "ctx-2026.11"
+
+    # Older async IDs include the job key rather than a plain hex suffix;
+    # normalization must remain stable when the outbox retries delivery.
+    old_async = replace(_event(), trace_id=f"trace_job_{'c' * 32}", span_id=f"span_job_{'c' * 32}")
+    first = event_to_reliability_event_json(old_async)
+    second = event_to_reliability_event_json(old_async)
+    assert first["trace_id"] == second["trace_id"]
+    assert first["span_id"] == second["span_id"]
+    assert len(first["trace_id"]) == 32
+    assert len(first["span_id"]) == 16
+
+
+def test_caller_supplied_prefixed_correlation_ids_survive_delivery() -> None:
+    event = replace(_event(), trace_id="trace_customer", span_id="span_customer")
+    body = event_to_reliability_event_json(event)
+    assert body["trace_id"] == "trace_customer"
+    assert body["span_id"] == "span_customer"
 
 
 def test_claim_summary_round_trips_through_the_wire_json() -> None:

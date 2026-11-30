@@ -207,6 +207,7 @@ class OutboxEvent:
     usage_summary: Usage
     project_id: str | None = None
     application_id: str | None = None
+    application_context_version: str | None = None
     interaction_id: str | None = None
     trace_id: str | None = None
     span_id: str | None = None

@@ -97,6 +97,7 @@ def build_outbox_event(result: VerificationResult) -> OutboxEvent:
         usage_summary=result.usage_summary,
         project_id=result.project_id,
         application_id=result.application_id,
+        application_context_version=result.provenance.application_context_version,
         interaction_id=result.interaction_id,
         trace_id=result.trace_id,
         span_id=result.span_id,

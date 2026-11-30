@@ -139,8 +139,9 @@ class Verifier:
             VerificationResult with verdict, scores, and claims.
         """
         started_at = datetime.now(timezone.utc)
-        trace_id = request.trace_id or f"trace_{uuid.uuid4().hex[:32]}"
-        span_id = request.span_id or f"span_{uuid.uuid4().hex[:16]}"
+        # Match Observability's 32/16-character W3C correlation keys.
+        trace_id = request.trace_id or uuid.uuid4().hex
+        span_id = request.span_id or uuid.uuid4().hex[:16]
 
         builder = VerificationResultBuilder(
             request_id=request.request_id,
@@ -295,6 +296,7 @@ class Verifier:
                 policy_version=None,
                 mode=request.mode,
                 routing_profile_version=routing_profile.version,
+                application_context_version=request.application_context_version,
                 started_at=started_at,
                 completed_at=completed_at,
                 attempts=all_attempts,
@@ -421,6 +423,7 @@ class Verifier:
             policy_version=request.policy.version if request.policy else None,
             mode=request.mode,
             routing_profile_version=routing_profile.version,
+            application_context_version=request.application_context_version,
             started_at=started_at,
             completed_at=completed_at,
             attempts=attempts,
@@ -529,6 +532,7 @@ class Verifier:
             policy_version=request.policy.version if request.policy else None,
             mode=request.mode,
             routing_profile_version=routing_profile_for(request.mode).version,
+            application_context_version=request.application_context_version,
             started_at=started_at,
             completed_at=completed_at,
             attempts=[attempt],

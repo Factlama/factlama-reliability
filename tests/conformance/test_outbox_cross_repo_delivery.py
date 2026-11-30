@@ -20,6 +20,8 @@ its venv) is the natural next pass, not done here.
 """
 
 import asyncio
+import base64
+import json
 import os
 import socket
 import subprocess
@@ -147,6 +149,15 @@ def observability_service(observability_database_url: str) -> Iterator[str]:
     env = {
         **os.environ,
         "FACTLAMA_DATABASE_URL": observability_database_url,
+        # Keep this fixture bootable against current Collector revisions,
+        # which require the authority reader and retirement-key baseline
+        # even when exercising only ReliabilityEvent ingress.
+        "FACTLAMA_LOG_AUTHORITY_DATABASE_URL": observability_database_url,
+        "FACTLAMA_LOG_RETIREMENT_KEYS": json.dumps(
+            {"test-key": base64.b64encode(b"r" * 32).decode()}
+        ),
+        "FACTLAMA_LOG_RETIREMENT_ACTIVE_KEY_ID": "test-key",
+        "FACTLAMA_LOG_BATCH_DIGEST_SECRET": base64.b64encode(b"d" * 32).decode(),
         "FACTLAMA_RELIABILITY_WORKLOAD_TOKEN": WORKLOAD_TOKEN,
     }
     python = _observability_python()

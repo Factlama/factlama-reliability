@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -79,8 +80,15 @@ async def process_claimed_job(
     request = claimed.request
     fencing_token = claimed.fencing_token
     started_at = datetime.now(timezone.utc)
-    trace_id = request.trace_id or f"trace_{claimed.job_id}"
-    span_id = request.span_id or f"span_{claimed.job_id}"
+    # Deterministic for this durable job across retries, with standard
+    # widths for Observability's correlation columns.
+    trace_id = (
+        request.trace_id or uuid.uuid5(uuid.NAMESPACE_URL, f"factlama:{claimed.job_id}:trace").hex
+    )
+    span_id = (
+        request.span_id
+        or uuid.uuid5(uuid.NAMESPACE_URL, f"factlama:{claimed.job_id}:span").hex[:16]
+    )
 
     try:
         if await backend.is_cancellation_requested(claimed.job_id):

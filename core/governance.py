@@ -136,6 +136,7 @@ def governed_request_payload(request: VerificationRequest, mode: CaptureMode) ->
         "span_id": request.span_id,
         "model": request.model,
         "prompt_version": request.prompt_version,
+        "application_context_version": request.application_context_version,
         "claim_count": len(request.claims),
         "evidence_count": len(request.evidence),
         "citation_count": len(request.citations),
