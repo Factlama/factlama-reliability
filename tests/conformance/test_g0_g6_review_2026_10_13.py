@@ -110,6 +110,7 @@ async def test_revocation_preserves_real_attempts_and_usage(backend, registry):
         claimed.job_id,
         claimed.fencing_token,
         result,
+        tenant=tenant,
         tenant_id=tenant.tenant_id,
         started_at=started,
         request=claimed.request,

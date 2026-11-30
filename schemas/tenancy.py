@@ -12,7 +12,7 @@ of a live API existing to call it from.
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from schemas.policy import ExecutionStorageMode
+from schemas.policy import CaptureMode, ExecutionStorageMode
 
 
 class TenantContext(BaseModel):
@@ -41,6 +41,35 @@ class TenantContext(BaseModel):
             "resolve_effective_execution_storage_mode`), not trusted alone, "
             "or any authenticated caller could grant itself durable storage "
             "just by changing its own request body."
+        ),
+    )
+    interaction_store_capture_grant: CaptureMode = Field(
+        default=CaptureMode.METADATA_ONLY,
+        description=(
+            "ADR-024's trusted, operator-configured ceiling on this tenant's "
+            "InteractionStore capture mode -- never set from a request, same "
+            "reasoning as execution_storage_grant above: a request's own "
+            "capture-mode selection must be intersected against this grant "
+            "(`schemas.policy.resolve_effective_interaction_capture_mode`), "
+            "not trusted alone, or any authenticated caller could have claim "
+            "text/evidence/citations persisted just by changing its own "
+            "request body."
+        ),
+    )
+    interaction_store_read_grant: bool = Field(
+        default=False,
+        description=(
+            "ADR-024 Phase 4's trusted, operator-configured content-read "
+            "permission -- never set from a request, and never implied by "
+            "being authorized for telemetry/metadata APIs or by knowing a "
+            "valid evaluation/claim ID. Independent of "
+            "interaction_store_capture_grant above: capture (write) and "
+            "content-read (read) are two separately checked gates. Boolean,"
+            " not a CaptureMode richness scale -- a distinct permission, "
+            "not a graduated one. Rechecked from this live, authenticated "
+            "context on every request, never cached, so disabling or "
+            "downgrading it denies reads immediately, including through a "
+            "previously issued reference."
         ),
     )
 

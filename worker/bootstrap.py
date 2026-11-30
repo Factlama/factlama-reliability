@@ -23,6 +23,9 @@ from contextlib import asynccontextmanager
 import httpx
 
 from core.execution_storage import enforce_retired_keys_are_absent
+from core.interaction_storage import (
+    enforce_retired_keys_are_absent as enforce_interaction_store_retired_keys_are_absent,
+)
 from core.verifier import Verifier
 from storage.postgres.backend import PostgresStorageBackend
 from storage.postgres.engine import check_ready, close_engine, create_storage_engine
@@ -81,12 +84,23 @@ async def run() -> None:
         settings.retired_execution_storage_key_ids,
         settings.execution_storage_restore_mode,
     )
+    # ADR-024: a second, independent restore-safety gate for
+    # InteractionStore's own keyring -- in addition to, never instead of,
+    # the ADR-020 call above.
+    enforce_interaction_store_retired_keys_are_absent(
+        settings.interaction_storage_keyring,
+        settings.retired_interaction_store_key_ids,
+        settings.interaction_store_restore_mode,
+    )
     engine = create_storage_engine(settings.database_url)
     # ADR-019 SS3: fail startup explicitly rather than polling against a
     # database that was never reachable in the first place.
     await check_ready(engine)
     backend = PostgresStorageBackend(
-        engine, execution_storage_keyring=settings.execution_storage_keyring
+        engine,
+        execution_storage_keyring=settings.execution_storage_keyring,
+        interaction_storage_keyring=settings.interaction_storage_keyring,
+        default_interaction_store_ttl_seconds=settings.interaction_store_ttl_seconds,
     )
     registry = PostgresRevocationRegistry(engine)
     verifier = Verifier()

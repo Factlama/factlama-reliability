@@ -74,13 +74,20 @@ class CaptureMode(str, Enum):
     persisted `VerificationResult`'s claim text, rationale and violation
     messages are written raw, redacted, or not written at all.
 
-    `NONE` and `METADATA_ONLY` are treated identically by this pass -- both
-    "never write raw content" (ADR-008); the distinction between a fully
-    disabled telemetry tier and a metadata-only one is G8/G10's
-    InteractionStore, not this pass's. `REDACTED` writes only after
-    `core.governance`'s own redaction step. `FULL` persists raw content --
-    choosing it here *is* ADR-008's required "explicit tenant opt-in," since
-    no separate authorization mechanism exists yet.
+    `NONE` and `METADATA_ONLY` are treated identically by `core.governance`'s
+    own pass -- both "never write raw content" (ADR-008); ADR-024's
+    InteractionStore (`core.interaction_storage`/`core.interaction_governance`)
+    is the one place that does distinguish a fully disabled telemetry tier
+    from a metadata-only one, since its content-bearing fields are gated
+    structurally by `contracts/v0.1`'s `InteractionSnapshot` schema on
+    exactly that distinction. `REDACTED` writes only after the relevant
+    redaction step (`core.governance`'s for `VerificationResult`,
+    `core.interaction_governance`'s for `InteractionSnapshot`). `FULL`
+    persists raw content -- choosing it here *is* ADR-008's required
+    "explicit tenant opt-in," since no separate authorization mechanism
+    exists yet for `VerificationResult`'s own capture pass (ADR-024 adds
+    one specifically for InteractionStore writes; see
+    `resolve_effective_interaction_capture_mode` below).
     """
 
     NONE = "NONE"
@@ -100,6 +107,41 @@ class CapturePolicy(BaseModel):
         description="Persistence-time capture control (ADR-008); does not affect the immediate "
         "response, only what a worker persists (CONTRACTS.md).",
     )
+
+
+_CAPTURE_MODE_RESTRICTIVENESS: dict[CaptureMode, int] = {
+    CaptureMode.NONE: 0,
+    CaptureMode.METADATA_ONLY: 1,
+    CaptureMode.REDACTED: 2,
+    CaptureMode.FULL: 3,
+}
+"""ADR-024: a total order over `CaptureMode`'s content-richness, used only
+by `resolve_effective_interaction_capture_mode` below -- `core.governance`'s
+own `VerificationResult` capture pass has no equivalent intersection today
+and is unaffected by this ordering existing."""
+
+
+def resolve_effective_interaction_capture_mode(
+    *, requested: CaptureMode, tenant_grant: CaptureMode
+) -> CaptureMode:
+    """ADR-024 Phase 2: mirrors `resolve_effective_execution_storage_mode`'s
+    exact reasoning (ADR-020 section 1/A3 of its 2026-10-14 review) for
+    InteractionStore writes -- "a client request can narrow permissions but
+    cannot grant itself storage rights." The effective mode is the LESS
+    content-rich of `requested` and `tenant_grant` (never more than either
+    alone would allow): a tenant granted only `METADATA_ONLY` cannot have an
+    InteractionStore write actually persist content just because one
+    request's `policy.interaction_store.mode` (not yet a wire field; see
+    `core.interaction_storage`'s caller) asks for `FULL`, and a request
+    that itself asks for something less rich than its tenant's grant gets
+    exactly what it asked for, not upgraded to the grant's ceiling.
+
+    Both enforcement points for InteractionStore writes should call this
+    with the same two values rather than each re-deriving the intersection
+    independently, the same discipline `resolve_effective_execution_storage_mode`
+    already established for ADR-020.
+    """
+    return min(requested, tenant_grant, key=lambda mode: _CAPTURE_MODE_RESTRICTIVENESS[mode])
 
 
 class ExecutionStorageMode(str, Enum):
@@ -162,6 +204,26 @@ class ExecutionStoragePolicy(BaseModel):
         default=ExecutionStorageMode.NO_PERSISTENCE,
         description="Whether durable async execution may persist recoverable inputs "
         "(ADR-020); independent of capture.mode, which governs results/telemetry.",
+    )
+
+
+class InteractionStorePolicy(BaseModel):
+    """ADR-024 Phase 3: a request's own "ask" for InteractionStore content
+    capture -- the `requested` half of `resolve_effective_interaction_capture_mode`,
+    intersected there against `TenantContext.interaction_store_capture_grant`
+    (the trusted ceiling, never this field alone). Mirrors
+    `ExecutionStoragePolicy` exactly: independent of `capture.mode`, which
+    governs `VerificationResult`/telemetry persistence, not InteractionStore
+    writes. `METADATA_ONLY` is the safe default -- a request that never sets
+    this field asks for no InteractionStore content, same as it already gets
+    for `capture.mode`.
+    """
+
+    mode: CaptureMode = Field(
+        default=CaptureMode.METADATA_ONLY,
+        description="Requested InteractionStore capture mode (ADR-024 Phase 3); "
+        "intersected against the tenant's own interaction_store_capture_grant, "
+        "independent of capture.mode.",
     )
 
 
@@ -263,6 +325,7 @@ class Policy(BaseModel):
     )
     capture: CapturePolicy = Field(default_factory=CapturePolicy)
     execution_storage: ExecutionStoragePolicy = Field(default_factory=ExecutionStoragePolicy)
+    interaction_store: InteractionStorePolicy = Field(default_factory=InteractionStorePolicy)
     risk_tier: str | None = Field(
         None,
         description=(

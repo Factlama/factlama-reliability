@@ -23,6 +23,8 @@ are one of `storage.errors`'s typed exceptions.
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
+from schemas.interaction_snapshot import InteractionSnapshot
+from schemas.policy import CaptureMode
 from schemas.tenancy import TenantContext
 from schemas.verification import VerificationRequest, VerificationResult
 from storage.models import ClaimedJob, Job, OutboxEvent
@@ -237,4 +239,204 @@ class StorageBackend(Protocol):
         implementation also logs the oldest expiry age among purged rows
         on every sweep that finds work -- the cleanup-lag monitoring signal
         ADR-020 section 4 asks for."""
+        ...
+
+    async def write_interaction_snapshot(
+        self,
+        tenant: TenantContext,
+        *,
+        evaluation_id: str,
+        claim_id: str,
+        project_id: str,
+        application_id: str,
+        snapshot: InteractionSnapshot,
+        requested_capture_mode: CaptureMode,
+    ) -> None:
+        """ADR-024 Phase 2: `project_id`/`application_id` are required, not
+        optional -- the wire contract (`interaction_snapshot.schema.json`)
+        requires them as part of this identity's own key, and `tenant.
+        authorizes(project_id, application_id)` must have real values to
+        check (ADR-024 Phase 2 review finding 2) -- an unscoped write is not
+        a valid request this method can accept.
+
+        Govern (`core.interaction_governance`) and encrypt
+        (`core.interaction_storage`) `snapshot`'s content under the
+        *effective* capture mode -- `requested_capture_mode` intersected
+        against `tenant.interaction_store_capture_grant`
+        (`schemas.policy.resolve_effective_interaction_capture_mode`), never
+        `requested_capture_mode` trusted alone; a request can narrow
+        permissions but never grant itself storage rights, the same
+        reasoning ADR-020 section 1/A3 already established for execution
+        storage.
+
+        Raises `storage.errors.InteractionCaptureNotAuthorized` when
+        `project_id`/`application_id` fall outside what `tenant` itself is
+        authorized for, or when the effective mode is `NONE`/`METADATA_ONLY`
+        -- before any insert, not after a partial write.
+
+        A repeated write with identical governed content for the same
+        `(tenant, evaluation, claim)` is a no-op. A write that only
+        transitions a field from `PENDING_CAPTURE`/`TEMPORARILY_UNAVAILABLE`
+        to a resolved state is merged in as a legitimate completion
+        (`core.interaction_governance.merge_interaction_snapshots`); a write
+        asserting different, already-*resolved* content for the same field
+        raises `storage.errors.InteractionSnapshotConflict`. For
+        `evidence_sent`/`caller_citations`, this completion rule applies per
+        *item* (matched by `evidence_id`/`citation_id`), not to the whole
+        list at once (ADR-024 Phase 2 followup review finding 4) -- a list
+        already `PRESENT` overall that still contains one individually
+        `PENDING_CAPTURE` item can have just that item completed without
+        the whole list being rejected as a conflict.
+
+        A write targeting an identity that `delete_interaction_snapshot` has
+        already permanently tombstoned is a silent no-op, not a raised
+        error -- the same existence-privacy rule every other tenant-scoped
+        operation here applies (a revoked identity is invisible, not
+        distinguishable from one that never existed), mirroring how
+        ADR-020's own tombstone check silently refuses a claim rather than
+        raising.
+
+        ADR-024 Phase 2 followup review findings 1/3: this method's
+        tombstone-check and its existing-row read/merge/write both run
+        inside a `SERIALIZABLE` transaction, retried from scratch (up to a
+        bounded number of attempts) on PostgreSQL's own `40001
+        serialization_failure` -- a plain check-then-act under a lower
+        isolation level cannot detect a concurrent `delete_interaction_snapshot`
+        committing a tombstone in the gap between this method's own
+        tombstone check and its insert (which would otherwise let the write
+        resurrect just-deleted content), nor can it detect two concurrent
+        writers completing *different* fields of the same pending snapshot
+        racing their own read-merge-write sequences (which would otherwise
+        let the later writer's stale read silently discard the earlier
+        writer's already-committed completion). Both races are real,
+        reproduced against actual PostgreSQL, not merely theoretical.
+        """
+        ...
+
+    async def read_interaction_snapshot(
+        self, tenant: TenantContext, *, evaluation_id: str, claim_id: str
+    ) -> InteractionSnapshot | None:
+        """ADR-024 Phase 2: tenant-scoped storage read -- decrypts and
+        reconstructs the governed `InteractionSnapshot` that was actually
+        persisted. `tenant_id` is part of the SQL predicate itself (ADR-024
+        Phase 2 review finding 4) -- evaluation_id/claim_id are caller-
+        generated and not guaranteed unique across tenants, so a query that
+        filtered by tenant only in Python after already selecting an
+        arbitrary matching row could return another tenant's content, or
+        wrongly return `None` for a tenant whose own row genuinely exists.
+        Returns `None` for a missing, cross-tenant, or cross-project/
+        application identity (same fail-safe indistinguishability as
+        `get_result`/`get_job_status`), and for an identity past its
+        absolute `expires_at` -- expiry is enforced before decryption is
+        even attempted (ADR-024 Phase 2 review finding 1; CONTRACTS.md:
+        "EXPIRED are read-time semantics only... never an attestation of
+        physical deletion" -- the purge sweep may not have removed the row
+        yet, but it is already invisible to reads).
+
+        This is NOT the authorized content-read API (ADR-024 Phase 4) --
+        no content-read-permission check happens here, only the same
+        tenant/project/application scoping every other storage method
+        already does. A caller one layer up is responsible for the
+        separate content-read-permission check before ever calling this.
+
+        Raises `storage.errors.InteractionSnapshotCorrupted` on tampered or
+        undecryptable ciphertext -- never falls back to an empty snapshot
+        as if it were real."""
+        ...
+
+    async def read_interaction_snapshot_with_audit(
+        self,
+        tenant: TenantContext,
+        *,
+        evaluation_id: str,
+        claim_id: str,
+        credential_fingerprint: str,
+        request_id: str,
+    ) -> tuple[InteractionSnapshot, str, str] | None:
+        """ADR-024 Phase 4: the authorized content-read API's own storage
+        primitive -- unlike `read_interaction_snapshot` above (an internal,
+        pre-Phase-4 building block with no permission check of its own),
+        this IS the content-read path: the caller has already checked
+        `tenant.interaction_store_read_grant` before calling this.
+
+        Returns `(snapshot, project_id, application_id)` -- the latter two
+        are this row's own stored scope, not `tenant`'s (which may be the
+        broader whole-tenant scope the credential is authorized for). The
+        wire contract (API.md, `interaction_snapshot.schema.json`) requires
+        the actual scope at the response's top level, so a caller building
+        that response must use these, never `tenant.project_id`/
+        `tenant.application_id` directly.
+
+        Per the project owner's explicit direction, this performs the scope
+        check, the read/decrypt, and the audit-record insert as ONE atomic
+        transaction -- never as a read followed by a separate best-effort
+        audit write, since auditing this feature is a stated requirement,
+        not a convenience. Returns `None` for the same fail-safe-
+        indistinguishable reasons `read_interaction_snapshot` does (missing,
+        cross-tenant, cross-project/application, or expired identity) --
+        and in every one of those cases, nothing is audited: no content was
+        released, so there is no `snapshot_id` to audit by
+        (`CONTRACTS.md`: "audited by snapshot_id and scope").
+
+        On a successful release, inserts exactly one row into the
+        append-only `interaction_snapshot_access_audit` table (tenant/
+        project/application/evaluation/claim scope, `snapshot_id`,
+        `credential_fingerprint`, `request_id`, `accessed_at`, and
+        `outcome="CONTENT_RELEASED"` -- recording that content left the
+        storage layer, not that any human viewed it) and commits before
+        returning the decrypted `InteractionSnapshot`. If the transaction
+        fails for any reason, it raises rather than returning content --
+        a caller must never release content it could not also durably
+        audit. Raises `storage.errors.InteractionSnapshotCorrupted` on
+        tampered or undecryptable ciphertext, same as
+        `read_interaction_snapshot`."""
+        ...
+
+    async def delete_interaction_snapshot(
+        self, tenant: TenantContext, *, evaluation_id: str, claim_id: str
+    ) -> bool:
+        """ADR-024 Phase 2: explicit, caller-triggered deletion of one
+        `interaction_snapshots` row -- the "revocation... prevent subsequent
+        reads" mechanism ADR-024 names, independent of the automatic
+        `expires_at` sweep. Checks the row's own project_id/application_id
+        against `tenant.authorizes(...)` before deleting (ADR-024 Phase 2
+        review finding 2: filtering by `tenant_id` alone let a credential
+        scoped to a *different* project/application within the *same*
+        tenant delete a snapshot outside its own authorized scope). Returns
+        whether a row was actually deleted (`False` for a missing, cross-
+        tenant, or cross-project/application identity, not an error --
+        same existence-privacy rule as every other tenant-scoped method
+        here: an unauthorized caller cannot distinguish "not yours" from
+        "doesn't exist").
+
+        Atomically records a permanent tombstone (ADR-024 Phase 2 review
+        finding 3) so a later, delayed or replayed capture write for this
+        same identity cannot resurrect the deleted content -- see
+        `write_interaction_snapshot`'s own note on this. There is no un-
+        delete; this is final.
+
+        ADR-024 Phase 2 followup review finding 1: runs inside the same
+        `SERIALIZABLE`-with-retry transaction discipline as
+        `write_interaction_snapshot`, so PostgreSQL's own conflict detection
+        -- not a hand-rolled lock -- is what actually prevents a concurrent
+        writer racing this delete for the same identity from resurrecting
+        content this call is in the middle of retiring."""
+        ...
+
+    async def purge_expired_interaction_snapshots(self) -> int:
+        """ADR-024 Phase 2: delete every `interaction_snapshots` row past
+        its absolute `expires_at`, regardless of any other state -- the
+        independent sweep (`worker.interaction_store_expiry_cleanup`) that
+        bounds retention. Mirrors `purge_expired_execution_inputs`'s shape,
+        simpler than it: a snapshot has no owning job/lease to reconcile.
+        Returns the number of rows purged.
+
+        ADR-024 Phase 2 followup review finding 2: natural expiry is as
+        permanent as explicit deletion -- every purged row's identity gets
+        a permanent tombstone written atomically with its delete (the same
+        table, and the same silent-no-op write-side check, that
+        `delete_interaction_snapshot` uses), so a later identical write
+        cannot simply recreate the snapshot with a fresh retention window
+        and defeat the TTL. Also runs `SERIALIZABLE`-with-retry (finding 1)
+        for the same reason as the other two mutating methods."""
         ...

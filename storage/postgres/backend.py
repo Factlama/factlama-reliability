@@ -25,8 +25,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import and_, delete, exists, or_, select, update
+from sqlalchemy import and_, delete, exists, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from core.execution_storage import (
@@ -38,7 +39,27 @@ from core.execution_storage import (
     encrypt_request_payload,
 )
 from core.governance import governed_request_payload
-from schemas.policy import ExecutionStorageMode, Policy, resolve_effective_execution_storage_mode
+from core.interaction_governance import (
+    ContentMergeConflict,
+    govern_interaction_snapshot,
+    merge_interaction_snapshots,
+)
+from core.interaction_storage import (
+    EncryptedSnapshot,
+    InteractionSnapshotDecryptionFailed,
+    InteractionStorageConfigurationError,
+    InteractionStorageKeyring,
+    decrypt_snapshot_content,
+    encrypt_snapshot_content,
+)
+from schemas.interaction_snapshot import InteractionSnapshot
+from schemas.policy import (
+    CaptureMode,
+    ExecutionStorageMode,
+    Policy,
+    resolve_effective_execution_storage_mode,
+    resolve_effective_interaction_capture_mode,
+)
 from schemas.tenancy import TenantContext
 from schemas.verification import VerificationRequest, VerificationResult
 from storage.backend import StorageBackend
@@ -46,6 +67,9 @@ from storage.errors import (
     EvaluationConflict,
     ExecutionInputExpired,
     ExecutionStorageNotAuthorized,
+    InteractionCaptureNotAuthorized,
+    InteractionSnapshotConflict,
+    InteractionSnapshotCorrupted,
     JobConflict,
     JobNotFound,
     LeaseExpired,
@@ -55,12 +79,31 @@ from storage.postgres.tables import (
     evaluations,
     execution_input_tombstones,
     idempotency_keys,
+    interaction_snapshot_access_audit,
+    interaction_snapshot_tombstones,
+    interaction_snapshots,
     job_execution_inputs,
     jobs,
     outbox_events,
 )
 
 logger = logging.getLogger(__name__)
+
+_MAX_SERIALIZABLE_ATTEMPTS = 5
+"""ADR-024 Phase 2 followup review findings 1/3: the InteractionStore's
+write/delete/purge methods each read state (a tombstone check, or an
+existing row to merge onto) and later act on it within the same
+transaction -- a cross-table write-skew pattern plain READ COMMITTED
+transactions cannot detect against each other. Running these three
+methods at SERIALIZABLE isolation lets PostgreSQL's own predicate-lock
+conflict detection catch the race instead of us hand-rolling locks, at
+the cost of an occasional `40001 serialization_failure` that must be
+retried from scratch (the whole transaction, not just the failing
+statement) rather than treated as a real error."""
+
+
+def _is_serialization_failure(exc: DBAPIError) -> bool:
+    return getattr(exc.orig, "sqlstate", None) == "40001"
 
 
 def _hash_json(value: dict[str, Any]) -> str:
@@ -144,6 +187,8 @@ class PostgresStorageBackend(StorageBackend):
         *,
         execution_storage_keyring: ExecutionStorageKeyring | None = None,
         default_execution_input_ttl_seconds: int = 3600,
+        interaction_storage_keyring: InteractionStorageKeyring | None = None,
+        default_interaction_store_ttl_seconds: int = 3600,
     ) -> None:
         self._engine = engine
         # ADR-020: `None` is valid construction (mirrors the keyring's own
@@ -152,6 +197,15 @@ class PostgresStorageBackend(StorageBackend):
         # never silently falling back to plaintext storage.
         self._execution_storage_keyring = execution_storage_keyring
         self._default_execution_input_ttl = timedelta(seconds=default_execution_input_ttl_seconds)
+        # ADR-024: same fail-closed discipline, independently keyed -- a
+        # content-capable InteractionStore write against an instance with
+        # no interaction-storage keyring configured fails loudly, never
+        # silently falling back to plaintext or to the execution-storage
+        # keyring above.
+        self._interaction_storage_keyring = interaction_storage_keyring
+        self._default_interaction_store_ttl = timedelta(
+            seconds=default_interaction_store_ttl_seconds
+        )
 
     async def submit_or_get_job(
         self,
@@ -286,6 +340,13 @@ class PostgresStorageBackend(StorageBackend):
                     attempt_count=0,
                     fencing_token=0,
                     cancel_requested=False,
+                    # ADR-024 Phase 3: the submitting tenant's own trusted
+                    # grant, mirrored onto this row -- see the column's own
+                    # docstring in storage/postgres/tables.py for why this
+                    # must round-trip through the job rather than relying on
+                    # a `ClaimedJob.tenant` reconstructed later from bare
+                    # columns alone.
+                    interaction_store_capture_grant=tenant.interaction_store_capture_grant.value,
                 )
             )
             await conn.execute(
@@ -333,6 +394,7 @@ class PostgresStorageBackend(StorageBackend):
                         jobs.c.project_id,
                         jobs.c.application_id,
                         jobs.c.deadline,
+                        jobs.c.interaction_store_capture_grant,
                     )
                     .where(due)
                     .order_by(jobs.c.created_at)
@@ -507,6 +569,13 @@ class PostgresStorageBackend(StorageBackend):
                     tenant_id=candidate.tenant_id,
                     project_id=candidate.project_id,
                     application_id=candidate.application_id,
+                    # ADR-024 Phase 3: the real, operator-configured grant
+                    # as of submission time, round-tripped through this row
+                    # -- see the column's own docstring in
+                    # storage/postgres/tables.py.
+                    interaction_store_capture_grant=CaptureMode(
+                        candidate.interaction_store_capture_grant
+                    ),
                 ),
                 request=request,
                 fencing_token=claimed.fencing_token,
@@ -1074,6 +1143,563 @@ class PostgresStorageBackend(StorageBackend):
             lag_seconds = (now - oldest_expiry).total_seconds()
             logger.info(
                 "execution-input expiry sweep purged %d row(s); oldest cleanup lag %.1fs",
+                len(expired),
+                lag_seconds,
+            )
+        return purged_count
+
+    async def write_interaction_snapshot(
+        self,
+        tenant: TenantContext,
+        *,
+        evaluation_id: str,
+        claim_id: str,
+        project_id: str,
+        application_id: str,
+        snapshot: InteractionSnapshot,
+        requested_capture_mode: CaptureMode,
+    ) -> None:
+        # ADR-024 Phase 2 review finding 2: a request can narrow its own
+        # permissions but must never act outside the scope its own
+        # credential is actually authorized for. Checked before any other
+        # work -- a tenant whose own grant covers project A must not be
+        # able to write under project B just by naming it as an argument.
+        if not tenant.authorizes(project_id, application_id):
+            raise InteractionCaptureNotAuthorized(
+                f"tenant {tenant.tenant_id!r} is not authorized to write interaction-store "
+                f"content for project_id={project_id!r}/application_id={application_id!r}"
+            )
+        # ADR-024: resolve against the tenant's own trusted grant, not the
+        # request's selection alone -- same reasoning as ADR-020 section
+        # 1/A3 for execution storage (`tenant` comes from authenticated
+        # ingress context, never a client-payload field).
+        effective_mode = resolve_effective_interaction_capture_mode(
+            requested=requested_capture_mode, tenant_grant=tenant.interaction_store_capture_grant
+        )
+        if effective_mode in (CaptureMode.NONE, CaptureMode.METADATA_ONLY):
+            raise InteractionCaptureNotAuthorized(
+                f"effective interaction-store capture mode {effective_mode.value} does not "
+                "authorize persisting claim content; this tenant's "
+                "interaction_store_capture_grant does not permit it, or the request itself "
+                "asked for less"
+            )
+        if self._interaction_storage_keyring is None:
+            raise InteractionStorageConfigurationError(
+                "interaction-store content writes require a configured interaction-storage "
+                "keyring; none was provided to this backend"
+            )
+
+        governed = govern_interaction_snapshot(snapshot, effective_mode)
+        key_id, key = self._interaction_storage_keyring.active_key()
+        content = governed.model_dump(mode="json", exclude_none=True)
+        content_hash = _hash_json(content)
+        encrypted = encrypt_snapshot_content(
+            content,
+            tenant_id=tenant.tenant_id,
+            evaluation_id=evaluation_id,
+            claim_id=claim_id,
+            key_id=key_id,
+            key=key,
+        )
+
+        for attempt_number in range(1, _MAX_SERIALIZABLE_ATTEMPTS + 1):
+            try:
+                async with self._engine.begin() as conn:
+                    # ADR-024 Phase 2 followup review finding 1: SERIALIZABLE
+                    # so PostgreSQL itself detects the write-skew below
+                    # (this transaction reads "no tombstone" while a
+                    # concurrent delete writes one) rather than trusting a
+                    # plain check-then-insert to stay valid across the gap.
+                    await conn.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+                    now = datetime.now(timezone.utc)
+                    expires_at = now + self._default_interaction_store_ttl
+
+                    # ADR-024 Phase 2 review finding 3: a durable tombstone
+                    # survives physical deletion and permanently rejects any
+                    # later write for the same identity -- mirrors ADR-020's
+                    # own execution_input_tombstones exactly.
+                    tombstoned = (
+                        await conn.execute(
+                            select(interaction_snapshot_tombstones.c.tenant_id).where(
+                                interaction_snapshot_tombstones.c.tenant_id == tenant.tenant_id,
+                                interaction_snapshot_tombstones.c.evaluation_id == evaluation_id,
+                                interaction_snapshot_tombstones.c.claim_id == claim_id,
+                            )
+                        )
+                    ).first()
+                    if tombstoned is not None:
+                        # Silent no-op, not a raised error: a retired
+                        # identity is permanently invisible to writes the
+                        # same way a deleted/cross-tenant row is permanently
+                        # invisible to reads -- existence-privacy, applied
+                        # to the write path too, rather than a
+                        # distinguishing signal that something was once
+                        # here.
+                        logger.info(
+                            "write_interaction_snapshot: claim %r (evaluation %r) is "
+                            "retired; write ignored",
+                            claim_id,
+                            evaluation_id,
+                        )
+                        return
+
+                    insert_stmt = (
+                        pg_insert(interaction_snapshots)
+                        .values(
+                            tenant_id=tenant.tenant_id,
+                            evaluation_id=evaluation_id,
+                            claim_id=claim_id,
+                            project_id=project_id,
+                            application_id=application_id,
+                            key_id=encrypted.key_id,
+                            payload_version=encrypted.payload_version,
+                            capture_mode=effective_mode.value,
+                            snapshot_id=governed.snapshot_id,
+                            capture_version=governed.capture_version,
+                            captured_at=governed.captured_at,
+                            content_hash=content_hash,
+                            nonce=encrypted.nonce,
+                            ciphertext=encrypted.ciphertext,
+                            created_at=now,
+                            expires_at=expires_at,
+                        )
+                        .on_conflict_do_nothing(
+                            index_elements=["tenant_id", "evaluation_id", "claim_id"]
+                        )
+                    )
+                    result = await conn.execute(insert_stmt)
+                    if result.rowcount > 0:
+                        return  # fresh insert -- nothing further to do
+
+                    # A row already exists for this identity. Decrypt it and
+                    # either (a) treat an identical rewrite as a no-op, (b)
+                    # merge a legitimate completion update (ADR-024 Phase 2
+                    # review finding 5), or (c) reject a genuine conflicting
+                    # rewrite.
+                    existing_row = (
+                        await conn.execute(
+                            select(interaction_snapshots).where(
+                                interaction_snapshots.c.tenant_id == tenant.tenant_id,
+                                interaction_snapshots.c.evaluation_id == evaluation_id,
+                                interaction_snapshots.c.claim_id == claim_id,
+                            )
+                        )
+                    ).one()
+                    # ADR-024 Phase 2 followup review (scope finding):
+                    # tenant_id/evaluation_id/claim_id alone identify a row,
+                    # but do not establish that THIS call's supplied
+                    # project_id/application_id match the project/application
+                    # this row was actually captured under. The
+                    # `tenant.authorizes(project_id, application_id)` check
+                    # above only validates that this credential may act under
+                    # the *supplied* scope -- a tenant-wide credential
+                    # (project_id=None on TenantContext) authorizes any
+                    # project, so it would pass that check regardless of
+                    # which project the existing row actually belongs to.
+                    # Require the supplied scope to equal the row's own
+                    # stored scope before any decrypt or merge, so a caller
+                    # authorized for project B (even via a tenant-wide
+                    # credential) can never complete or overwrite project
+                    # A's snapshot just because both happen to share a
+                    # tenant_id/evaluation_id/claim_id. Rejected before
+                    # decryption -- never reveals the other scope's content.
+                    if (
+                        existing_row.project_id != project_id
+                        or existing_row.application_id != application_id
+                    ):
+                        raise InteractionCaptureNotAuthorized(
+                            f"interaction snapshot for claim {claim_id!r} (evaluation "
+                            f"{evaluation_id!r}) already exists under a different "
+                            "project/application scope; refusing to merge or overwrite "
+                            "across scopes"
+                        )
+                    if existing_row.content_hash == content_hash:
+                        return  # byte-identical governed content -- idempotent retry, no-op
+
+                    existing_key = self._interaction_storage_keyring.resolve(existing_row.key_id)
+                    try:
+                        existing_content = decrypt_snapshot_content(
+                            EncryptedSnapshot(
+                                key_id=existing_row.key_id,
+                                payload_version=existing_row.payload_version,
+                                nonce=existing_row.nonce,
+                                ciphertext=existing_row.ciphertext,
+                            ),
+                            tenant_id=tenant.tenant_id,
+                            evaluation_id=evaluation_id,
+                            claim_id=claim_id,
+                            key=existing_key,
+                        )
+                    except InteractionSnapshotDecryptionFailed as exc:
+                        raise InteractionSnapshotCorrupted(str(exc)) from exc
+                    existing_snapshot = InteractionSnapshot.model_validate(existing_content)
+
+                    try:
+                        merged = merge_interaction_snapshots(existing_snapshot, governed)
+                    except ContentMergeConflict as exc:
+                        raise InteractionSnapshotConflict(
+                            f"interaction snapshot for claim {claim_id!r} (evaluation "
+                            f"{evaluation_id!r}) already exists with conflicting content: {exc}"
+                        ) from exc
+
+                    merged_content = merged.model_dump(mode="json", exclude_none=True)
+                    merged_hash = _hash_json(merged_content)
+                    merged_encrypted = encrypt_snapshot_content(
+                        merged_content,
+                        tenant_id=tenant.tenant_id,
+                        evaluation_id=evaluation_id,
+                        claim_id=claim_id,
+                        key_id=key_id,
+                        key=key,
+                    )
+                    # ADR-024 Phase 2 followup review finding 3: this UPDATE
+                    # targets a row this same transaction just read above.
+                    # Under SERIALIZABLE, if another transaction concurrently
+                    # committed a different update to this row since that
+                    # read, PostgreSQL raises `40001` here rather than
+                    # silently letting this stale read-merge-write overwrite
+                    # the other transaction's already-committed completion
+                    # -- caught below and retried against the fresh row.
+                    await conn.execute(
+                        update(interaction_snapshots)
+                        .where(
+                            interaction_snapshots.c.tenant_id == tenant.tenant_id,
+                            interaction_snapshots.c.evaluation_id == evaluation_id,
+                            interaction_snapshots.c.claim_id == claim_id,
+                        )
+                        .values(
+                            key_id=merged_encrypted.key_id,
+                            payload_version=merged_encrypted.payload_version,
+                            capture_mode=merged.capture_mode.value,
+                            capture_version=merged.capture_version,
+                            # snapshot_id/captured_at are NOT updated -- a
+                            # completion still describes the same original
+                            # capture event, just filling in more of it.
+                            content_hash=merged_hash,
+                            nonce=merged_encrypted.nonce,
+                            ciphertext=merged_encrypted.ciphertext,
+                            # expires_at is NOT extended -- same "no retry or
+                            # renewal may extend it" discipline as ADR-020's
+                            # job_execution_inputs.expires_at.
+                        )
+                    )
+                    return
+            except DBAPIError as exc:
+                if _is_serialization_failure(exc) and attempt_number < _MAX_SERIALIZABLE_ATTEMPTS:
+                    logger.info(
+                        "write_interaction_snapshot: serialization conflict for claim %r "
+                        "(evaluation %r), retrying (attempt %d/%d)",
+                        claim_id,
+                        evaluation_id,
+                        attempt_number,
+                        _MAX_SERIALIZABLE_ATTEMPTS,
+                    )
+                    continue
+                raise
+
+    async def read_interaction_snapshot(
+        self, tenant: TenantContext, *, evaluation_id: str, claim_id: str
+    ) -> InteractionSnapshot | None:
+        now = datetime.now(timezone.utc)
+        async with self._engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(
+                        interaction_snapshots.c.project_id,
+                        interaction_snapshots.c.application_id,
+                        interaction_snapshots.c.key_id,
+                        interaction_snapshots.c.payload_version,
+                        interaction_snapshots.c.nonce,
+                        interaction_snapshots.c.ciphertext,
+                        interaction_snapshots.c.expires_at,
+                    ).where(
+                        # ADR-024 Phase 2 review finding 4: tenant_id must be
+                        # part of the SQL predicate itself, not a Python-side
+                        # filter applied after an unscoped query already
+                        # picked an arbitrary row -- evaluation_id/claim_id
+                        # are caller-generated and not guaranteed unique
+                        # across tenants, so two tenants legitimately reusing
+                        # the same pair must each reach their own row, never
+                        # the other's.
+                        interaction_snapshots.c.tenant_id == tenant.tenant_id,
+                        interaction_snapshots.c.evaluation_id == evaluation_id,
+                        interaction_snapshots.c.claim_id == claim_id,
+                    )
+                )
+            ).first()
+        if row is None:
+            return None
+        if not tenant.authorizes(row.project_id, row.application_id):
+            # Fail-safe indistinguishability (CONTRACTS.md: "missing or
+            # inaccessible IDs return the same 404").
+            return None
+        # ADR-024 Phase 2 review finding 1: enforce expiry BEFORE decryption
+        # -- an expired row is invisible to reads regardless of whether the
+        # purge sweep has physically removed it yet (CONTRACTS.md: "EXPIRED
+        # are read-time semantics only... never an attestation of physical
+        # deletion"). No decrypt is even attempted for an expired row.
+        if row.expires_at <= now:
+            return None
+        if self._interaction_storage_keyring is None:
+            raise InteractionStorageConfigurationError(
+                "interaction-store content reads require a configured interaction-storage "
+                "keyring; none was provided to this backend"
+            )
+        key = self._interaction_storage_keyring.resolve(row.key_id)
+        try:
+            content = decrypt_snapshot_content(
+                EncryptedSnapshot(
+                    key_id=row.key_id,
+                    payload_version=row.payload_version,
+                    nonce=row.nonce,
+                    ciphertext=row.ciphertext,
+                ),
+                tenant_id=tenant.tenant_id,
+                evaluation_id=evaluation_id,
+                claim_id=claim_id,
+                key=key,
+            )
+        except InteractionSnapshotDecryptionFailed as exc:
+            raise InteractionSnapshotCorrupted(str(exc)) from exc
+        return InteractionSnapshot.model_validate(content)
+
+    async def read_interaction_snapshot_with_audit(
+        self,
+        tenant: TenantContext,
+        *,
+        evaluation_id: str,
+        claim_id: str,
+        credential_fingerprint: str,
+        request_id: str,
+    ) -> tuple[InteractionSnapshot, str, str] | None:
+        """ADR-024 Phase 4: the authorized content-read API's own storage
+        primitive. Scope check, decrypt, and audit-record insert all run in
+        ONE transaction -- per the project owner's explicit direction,
+        auditing this feature is a stated requirement, not a best-effort
+        side effect, so a failure to durably record the audit row must fail
+        the read itself rather than release unaudited content. See this
+        method's own docstring in `storage/backend.py` for the full
+        contract; the scope/expiry checks below mirror
+        `read_interaction_snapshot` exactly, just inside a write transaction
+        instead of a read-only connection.
+
+        Returns the snapshot together with its own stored `project_id`/
+        `application_id` (not `tenant`'s, which may be the broader
+        whole-tenant scope) -- API.md's wire contract requires the actual
+        scope at the top level of the response, and only this row's own
+        stored columns, never the caller's possibly-wider authorization,
+        can answer that truthfully.
+        """
+        now = datetime.now(timezone.utc)
+        async with self._engine.begin() as conn:
+            row = (
+                await conn.execute(
+                    select(
+                        interaction_snapshots.c.project_id,
+                        interaction_snapshots.c.application_id,
+                        interaction_snapshots.c.key_id,
+                        interaction_snapshots.c.payload_version,
+                        interaction_snapshots.c.nonce,
+                        interaction_snapshots.c.ciphertext,
+                        interaction_snapshots.c.expires_at,
+                    ).where(
+                        interaction_snapshots.c.tenant_id == tenant.tenant_id,
+                        interaction_snapshots.c.evaluation_id == evaluation_id,
+                        interaction_snapshots.c.claim_id == claim_id,
+                    )
+                )
+            ).first()
+            if row is None:
+                return None
+            if not tenant.authorizes(row.project_id, row.application_id):
+                # Fail-safe indistinguishability -- same as
+                # read_interaction_snapshot: nothing is audited either,
+                # since no content was released.
+                return None
+            if row.expires_at <= now:
+                return None
+            if self._interaction_storage_keyring is None:
+                raise InteractionStorageConfigurationError(
+                    "interaction-store content reads require a configured interaction-storage "
+                    "keyring; none was provided to this backend"
+                )
+            key = self._interaction_storage_keyring.resolve(row.key_id)
+            try:
+                content = decrypt_snapshot_content(
+                    EncryptedSnapshot(
+                        key_id=row.key_id,
+                        payload_version=row.payload_version,
+                        nonce=row.nonce,
+                        ciphertext=row.ciphertext,
+                    ),
+                    tenant_id=tenant.tenant_id,
+                    evaluation_id=evaluation_id,
+                    claim_id=claim_id,
+                    key=key,
+                )
+            except InteractionSnapshotDecryptionFailed as exc:
+                raise InteractionSnapshotCorrupted(str(exc)) from exc
+            snapshot = InteractionSnapshot.model_validate(content)
+
+            # Only reached once content is genuinely about to be released --
+            # the audit insert and the content return are atomic with each
+            # other via this same transaction's commit.
+            await conn.execute(
+                interaction_snapshot_access_audit.insert().values(
+                    audit_id=f"audit_{uuid4().hex}",
+                    tenant_id=tenant.tenant_id,
+                    project_id=row.project_id,
+                    application_id=row.application_id,
+                    evaluation_id=evaluation_id,
+                    claim_id=claim_id,
+                    snapshot_id=snapshot.snapshot_id,
+                    credential_fingerprint=credential_fingerprint,
+                    request_id=request_id,
+                    outcome="CONTENT_RELEASED",
+                    accessed_at=now,
+                )
+            )
+            return snapshot, row.project_id, row.application_id
+
+    async def delete_interaction_snapshot(
+        self, tenant: TenantContext, *, evaluation_id: str, claim_id: str
+    ) -> bool:
+        for attempt_number in range(1, _MAX_SERIALIZABLE_ATTEMPTS + 1):
+            try:
+                async with self._engine.begin() as conn:
+                    # ADR-024 Phase 2 followup review finding 1: SERIALIZABLE
+                    # for the same reason as write_interaction_snapshot --
+                    # this method's delete+tombstone must participate in
+                    # PostgreSQL's own conflict detection against a
+                    # concurrent writer racing the same identity, not just
+                    # be internally atomic with itself.
+                    await conn.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+                    now = datetime.now(timezone.utc)
+                    # ADR-024 Phase 2 review finding 2: fetch and authorize
+                    # the row's own project/application scope before
+                    # deleting -- filtering by tenant_id alone let a
+                    # credential scoped to a *different* project/application
+                    # within the same tenant delete a snapshot outside its
+                    # own authorized scope.
+                    row = (
+                        await conn.execute(
+                            select(
+                                interaction_snapshots.c.project_id,
+                                interaction_snapshots.c.application_id,
+                            ).where(
+                                interaction_snapshots.c.tenant_id == tenant.tenant_id,
+                                interaction_snapshots.c.evaluation_id == evaluation_id,
+                                interaction_snapshots.c.claim_id == claim_id,
+                            )
+                        )
+                    ).first()
+                    if row is None or not tenant.authorizes(row.project_id, row.application_id):
+                        # Same existence-privacy rule as read: a cross-scope
+                        # caller sees "nothing to delete," never a
+                        # distinguishing error.
+                        return False
+                    result = await conn.execute(
+                        delete(interaction_snapshots).where(
+                            interaction_snapshots.c.tenant_id == tenant.tenant_id,
+                            interaction_snapshots.c.evaluation_id == evaluation_id,
+                            interaction_snapshots.c.claim_id == claim_id,
+                        )
+                    )
+                    # ADR-024 Phase 2 review finding 3: record a permanent
+                    # tombstone atomically with the delete -- mirrors
+                    # ADR-020's own execution_input_tombstones; see
+                    # write_interaction_snapshot's own check against this
+                    # table.
+                    await conn.execute(
+                        pg_insert(interaction_snapshot_tombstones)
+                        .values(
+                            tenant_id=tenant.tenant_id,
+                            evaluation_id=evaluation_id,
+                            claim_id=claim_id,
+                            deleted_at=now,
+                        )
+                        .on_conflict_do_nothing(
+                            index_elements=["tenant_id", "evaluation_id", "claim_id"]
+                        )
+                    )
+                    return (result.rowcount or 0) > 0
+            except DBAPIError as exc:
+                if _is_serialization_failure(exc) and attempt_number < _MAX_SERIALIZABLE_ATTEMPTS:
+                    logger.info(
+                        "delete_interaction_snapshot: serialization conflict for claim %r "
+                        "(evaluation %r), retrying (attempt %d/%d)",
+                        claim_id,
+                        evaluation_id,
+                        attempt_number,
+                        _MAX_SERIALIZABLE_ATTEMPTS,
+                    )
+                    continue
+                raise
+        raise AssertionError("unreachable: loop always returns or raises")
+
+    async def purge_expired_interaction_snapshots(self) -> int:
+        """ADR-024 Phase 2 followup review finding 2: natural expiry must be
+        as permanent as explicit deletion -- a tombstone is written for
+        every purged identity in the same transaction as its delete, so a
+        later identical write cannot simply recreate the snapshot with a
+        fresh retention window and defeat the whole point of the TTL.
+        """
+        for attempt_number in range(1, _MAX_SERIALIZABLE_ATTEMPTS + 1):
+            try:
+                async with self._engine.begin() as conn:
+                    # ADR-024 Phase 2 followup review finding 1: SERIALIZABLE
+                    # so this sweep's read-then-delete-and-tombstone
+                    # participates in the same conflict detection as a
+                    # concurrent writer for the same identity.
+                    await conn.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+                    now = datetime.now(timezone.utc)
+                    expired = (
+                        await conn.execute(
+                            select(
+                                interaction_snapshots.c.tenant_id,
+                                interaction_snapshots.c.evaluation_id,
+                                interaction_snapshots.c.claim_id,
+                                interaction_snapshots.c.expires_at,
+                            ).where(interaction_snapshots.c.expires_at < now)
+                        )
+                    ).all()
+                    purged_count = 0
+                    if expired:
+                        result = await conn.execute(
+                            delete(interaction_snapshots).where(
+                                interaction_snapshots.c.expires_at < now
+                            )
+                        )
+                        purged_count = result.rowcount or 0
+                        for row in expired:
+                            await conn.execute(
+                                pg_insert(interaction_snapshot_tombstones)
+                                .values(
+                                    tenant_id=row.tenant_id,
+                                    evaluation_id=row.evaluation_id,
+                                    claim_id=row.claim_id,
+                                    deleted_at=now,
+                                )
+                                .on_conflict_do_nothing(
+                                    index_elements=["tenant_id", "evaluation_id", "claim_id"]
+                                )
+                            )
+                break
+            except DBAPIError as exc:
+                if _is_serialization_failure(exc) and attempt_number < _MAX_SERIALIZABLE_ATTEMPTS:
+                    logger.info(
+                        "purge_expired_interaction_snapshots: serialization conflict, "
+                        "retrying (attempt %d/%d)",
+                        attempt_number,
+                        _MAX_SERIALIZABLE_ATTEMPTS,
+                    )
+                    continue
+                raise
+        if expired:
+            oldest_expiry = min(row.expires_at for row in expired)
+            lag_seconds = (now - oldest_expiry).total_seconds()
+            logger.info(
+                "interaction-snapshot expiry sweep purged %d row(s); oldest cleanup lag %.1fs",
                 len(expired),
                 lag_seconds,
             )

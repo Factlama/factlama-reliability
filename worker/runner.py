@@ -24,6 +24,7 @@ from core.verifier import Verifier
 from judges.port import JudgeErrorCode
 from schemas.claims import ClaimVerification
 from schemas.policy import Policy
+from schemas.tenancy import TenantContext
 from schemas.verification import (
     AbstentionReason,
     Attempt,
@@ -33,6 +34,7 @@ from schemas.verification import (
 )
 from storage.backend import StorageBackend
 from storage.errors import EvaluationConflict, ExecutionInputExpired, LeaseExpired
+from storage.interaction_capture import capture_interactions
 from storage.models import ClaimedJob
 from storage.registry import RevocationRegistry
 from worker.outbox import build_outbox_event
@@ -124,6 +126,7 @@ async def process_claimed_job(
                 claimed.job_id,
                 fencing_token,
                 result,
+                tenant=claimed.tenant,
                 tenant_id=claimed.tenant.tenant_id,
                 started_at=started_at,
                 request=request,
@@ -160,6 +163,7 @@ async def process_claimed_job(
                 claimed.job_id,
                 fencing_token,
                 result,
+                tenant=claimed.tenant,
                 tenant_id=claimed.tenant.tenant_id,
                 started_at=started_at,
                 request=request,
@@ -199,6 +203,7 @@ async def process_claimed_job(
                 claimed.job_id,
                 fencing_token,
                 result,
+                tenant=claimed.tenant,
                 tenant_id=claimed.tenant.tenant_id,
                 started_at=started_at,
                 request=request,
@@ -259,12 +264,14 @@ async def process_claimed_job(
             claimed.job_id,
             fencing_token,
             result,
+            tenant=claimed.tenant,
             tenant_id=claimed.tenant.tenant_id,
             started_at=started_at,
             request=request,
             claim_count=len(claims),
             trace_id=trace_id,
             span_id=span_id,
+            attempt_claim_verifications=attempt_claim_verifications,
         )
 
     except _CancelledMidDispatch:
@@ -420,12 +427,14 @@ async def _commit(
     fencing_token: int,
     result: VerificationResult,
     *,
+    tenant: TenantContext,
     tenant_id: str,
     started_at: datetime,
     request: VerificationRequest,
     claim_count: int,
     trace_id: str,
     span_id: str,
+    attempt_claim_verifications: list[list[ClaimVerification]] | None = None,
 ) -> None:
     """Commit `result`, but only after two persistence-time gates.
 
@@ -443,9 +452,32 @@ async def _commit(
     race that check alone cannot.
 
     Second, applying `request.policy`'s `CaptureMode` (`core.governance`,
-    ADR-008) to whatever result is about to be written -- never to the
-    caller's own in-memory copy (CONTRACTS.md: "The immediate response may
-    contain claim text even when persistence is metadata-only").
+    ADR-008) to a *separate* copy (`governed_result`) used only for the
+    committed `VerificationResult`/outbox event -- never to the caller's own
+    in-memory copy (CONTRACTS.md: "The immediate response may contain claim
+    text even when persistence is metadata-only"), and, just as
+    deliberately, never to `result` itself: ADR-024 Phase 3's InteractionStore
+    capture (below) is gated by its own, independent
+    `policy.interaction_store.mode`/`tenant.interaction_store_capture_grant`
+    pair, not by `capture.mode` -- building snapshots from the
+    `capture.mode`-governed copy would wrongly couple two ADRs that are
+    deliberately kept independent (ADR-024's own `CaptureMode` doc comment).
+    A post-dispatch REVOKED override (above) still preserves `result.claims`/
+    `result.provenance.attempts` unchanged (only the overall status/verdict/
+    scores are invalidated) -- real dispatch happened and is faithfully
+    captured even when its overall verdict is withdrawn.
+
+    `attempt_claim_verifications` (the per-round, pre-merge
+    `ClaimVerification` lists from `_dispatch_with_bounded_retries`, when
+    this job actually dispatched) is passed straight through to
+    `storage.interaction_capture.capture_interactions` -- ADR-024 Phase 3
+    followup review finding 3: `worker.reconciliation.
+    merge_claim_verifications` discards a failed attempt's
+    `ContributingJudgment` once a later attempt for the same claim
+    succeeds, and the global `Attempt` it left in `result.provenance.
+    attempts` carries no `claim_id` to recover that link from afterward --
+    only the pre-merge data still has it. `None` for every pre-dispatch
+    abstention call site (nothing was ever dispatched there).
     """
     identity = provider_identity.registry_identity(verifier.model_provider)
     if await registry.is_revoked(*identity):
@@ -458,15 +490,22 @@ async def _commit(
             result, reason=AbstentionReason.REVOKED, request=request
         )
     capture_mode = (request.policy or Policy(id="default")).capture.mode
-    result = apply_capture_mode(result, capture_mode)
-    event = build_outbox_event(result)
+    governed_result = apply_capture_mode(result, capture_mode)
+    event = build_outbox_event(governed_result)
     try:
         await backend.commit_evaluation_and_outbox(
             job_id,
             fencing_token,
-            result,
+            governed_result,
             event,
             governed_request_json=governed_request_payload(request, capture_mode),
+        )
+        await capture_interactions(
+            backend,
+            tenant,
+            request,
+            result,
+            attempt_claim_verifications=attempt_claim_verifications,
         )
     except LeaseExpired:
         logger.warning(

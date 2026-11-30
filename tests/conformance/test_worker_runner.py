@@ -9,6 +9,8 @@ import asyncio
 import dataclasses
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy.ext.asyncio import AsyncEngine
+
 from core import provider_identity
 from core.verifier import Verifier
 from judges.port import (
@@ -21,7 +23,13 @@ from judges.port import (
 )
 from schemas.claims import Claim, ClaimVerdict, RationaleCode
 from schemas.evidence import Evidence
-from schemas.policy import ExecutionStorageMode, ExecutionStoragePolicy, Policy
+from schemas.policy import (
+    CaptureMode,
+    ExecutionStorageMode,
+    ExecutionStoragePolicy,
+    InteractionStorePolicy,
+    Policy,
+)
 from schemas.tenancy import TenantContext
 from schemas.verification import VerificationMode, VerificationRequest
 from storage.models import ClaimedJob, JobState
@@ -589,6 +597,7 @@ async def test_revocation_between_dispatch_and_commit_overrides_the_committed_re
         claimed.job_id,
         claimed.fencing_token,
         completed_result,
+        tenant=tenant,
         tenant_id=tenant.tenant_id,
         started_at=started_at,
         request=claimed.request,
@@ -620,3 +629,154 @@ async def test_unregistered_identity_is_not_revoked(registry: PostgresRevocation
     G4's own scope leaves every current T0 adapter unregistered by
     default."""
     assert not await registry.is_revoked("some-provider", "some-model@rev1", "0.1")
+
+
+async def test_committed_job_writes_decryptable_interaction_snapshot_when_opted_in(
+    backend: PostgresStorageBackend,
+    registry: PostgresRevocationRegistry,
+) -> None:
+    """ADR-024 Phase 3: an opted-in request (tenant grant FULL, request
+    also asking for FULL) must have its real claim text/evidence/verdict
+    readable back from the InteractionStore after the job commits."""
+    tenant = make_tenant()
+    request = _request(
+        "req-capture-1",
+        claims=[Claim(claim_id="c1", text="Paris is the capital of France.")],
+        evidence=[Evidence(evidence_id="e1", content="Paris is the capital of France.")],
+        policy=Policy(
+            id="test-durable-captured",
+            execution_storage=ExecutionStoragePolicy(mode=ExecutionStorageMode.DURABLE_ENCRYPTED),
+            interaction_store=InteractionStorePolicy(mode=CaptureMode.FULL),
+        ),
+    )
+    claimed = await _submit_and_claim(backend, tenant, request, "key-capture-1")
+    provider = _ScriptedProvider([{"c1": _supported("e1")}])
+    verifier = Verifier(model_provider=provider)
+
+    await process_claimed_job(claimed, backend, verifier, _fast_settings(), registry)
+
+    status = await backend.get_job_status(tenant, claimed.job_id)
+    assert status is not None and status.state == JobState.SUCCEEDED
+    snapshot = await backend.read_interaction_snapshot(
+        tenant, evaluation_id=status.evaluation_id, claim_id="c1"
+    )
+    assert snapshot is not None
+    assert snapshot.claim_text == "Paris is the capital of France."
+    assert snapshot.final_verdict == ClaimVerdict.SUPPORTED
+    assert snapshot.final_evidence_ids == ["e1"]
+    assert (
+        snapshot.attempts[0].evidence_sent[0].evidence.content == "Paris is the capital of France."
+    )
+
+
+async def test_no_interaction_snapshot_written_when_mode_is_metadata_only(
+    backend: PostgresStorageBackend,
+    registry: PostgresRevocationRegistry,
+) -> None:
+    """The ordinary, non-opted-in case: a request that never sets
+    `interaction_store.mode` (defaulting to METADATA_ONLY) must leave the
+    InteractionStore completely untouched, even though the tenant's own
+    grant would allow FULL."""
+    tenant = make_tenant()
+    request = _request(
+        "req-no-capture-1",
+        claims=[Claim(claim_id="c1", text="Paris is the capital of France.")],
+        evidence=[Evidence(evidence_id="e1", content="Paris is the capital of France.")],
+    )
+    claimed = await _submit_and_claim(backend, tenant, request, "key-no-capture-1")
+    provider = _ScriptedProvider([{"c1": _supported("e1")}])
+    verifier = Verifier(model_provider=provider)
+
+    await process_claimed_job(claimed, backend, verifier, _fast_settings(), registry)
+
+    status = await backend.get_job_status(tenant, claimed.job_id)
+    assert status is not None and status.state == JobState.SUCCEEDED
+    snapshot = await backend.read_interaction_snapshot(
+        tenant, evaluation_id=status.evaluation_id, claim_id="c1"
+    )
+    assert snapshot is None
+
+
+async def test_interaction_capture_failure_does_not_prevent_job_from_committing(
+    engine: AsyncEngine,
+    registry: PostgresRevocationRegistry,
+) -> None:
+    """ADR-024 Phase 3 item 5: a storage-layer capture failure (here, a
+    backend with no interaction-storage keyring configured at all) must
+    never prevent the real evaluation from committing SUCCEEDED -- the
+    evaluation and its InteractionStore capture are independent, and the
+    former must never depend on the latter succeeding."""
+    from storage.postgres.backend import PostgresStorageBackend as Backend
+    from tests.conformance.conftest import make_test_execution_storage_keyring
+
+    backend = Backend(
+        engine,
+        execution_storage_keyring=make_test_execution_storage_keyring(),
+        interaction_storage_keyring=None,
+    )
+    tenant = make_tenant()
+    request = _request(
+        "req-capture-fail-1",
+        claims=[Claim(claim_id="c1", text="Paris is the capital of France.")],
+        evidence=[Evidence(evidence_id="e1", content="Paris is the capital of France.")],
+        policy=Policy(
+            id="test-durable-captured-fail",
+            execution_storage=ExecutionStoragePolicy(mode=ExecutionStorageMode.DURABLE_ENCRYPTED),
+            interaction_store=InteractionStorePolicy(mode=CaptureMode.FULL),
+        ),
+    )
+    claimed = await _submit_and_claim(backend, tenant, request, "key-capture-fail-1")
+    provider = _ScriptedProvider([{"c1": _supported("e1")}])
+    verifier = Verifier(model_provider=provider)
+
+    await process_claimed_job(claimed, backend, verifier, _fast_settings(), registry)
+
+    status = await backend.get_job_status(tenant, claimed.job_id)
+    assert status is not None
+    assert status.state == JobState.SUCCEEDED
+    result = await backend.get_result(tenant, status.evaluation_id)
+    assert result is not None
+    assert result.claims[0].verdict == ClaimVerdict.SUPPORTED
+
+
+async def test_retry_preserves_failed_attempt_in_captured_snapshot(
+    backend: PostgresStorageBackend,
+    registry: PostgresRevocationRegistry,
+) -> None:
+    """ADR-024 Phase 3 followup review finding 3: a timeout-then-success
+    bounded retry must leave BOTH attempts in the captured snapshot --
+    `worker.reconciliation.merge_claim_verifications` keeps only the valid
+    (non-dispatch-failed) `ContributingJudgment` once one exists, so
+    capture must be built from the pre-merge, per-round data, not the
+    merged `result.claims` alone."""
+    tenant = make_tenant()
+    request = _request(
+        "req-retry-capture-1",
+        claims=[Claim(claim_id="c1", text="A claim.")],
+        evidence=[Evidence(evidence_id="e1", content="A claim.")],
+        policy=Policy(
+            id="test-durable-captured-retry",
+            execution_storage=ExecutionStoragePolicy(mode=ExecutionStorageMode.DURABLE_ENCRYPTED),
+            interaction_store=InteractionStorePolicy(mode=CaptureMode.FULL),
+        ),
+    )
+    claimed = await _submit_and_claim(backend, tenant, request, "key-retry-capture-1")
+    provider = _ScriptedProvider(
+        [
+            {"c1": _failure(JudgeErrorCode.TIMEOUT)},
+            {"c1": _supported("e1")},
+        ]
+    )
+    verifier = Verifier(model_provider=provider)
+
+    await process_claimed_job(claimed, backend, verifier, _fast_settings(max_attempts=2), registry)
+
+    status = await backend.get_job_status(tenant, claimed.job_id)
+    assert status is not None and status.state == JobState.SUCCEEDED
+    snapshot = await backend.read_interaction_snapshot(
+        tenant, evaluation_id=status.evaluation_id, claim_id="c1"
+    )
+    assert snapshot is not None
+    assert len(snapshot.attempts) == 2, "timed-out attempt disappeared during capture"
+    assert any(a.error is not None for a in snapshot.attempts)
+    assert any(a.verdict == ClaimVerdict.SUPPORTED for a in snapshot.attempts)

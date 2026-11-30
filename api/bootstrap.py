@@ -15,6 +15,9 @@ from fastapi import FastAPI
 
 from api.settings import get_settings
 from core.execution_storage import enforce_retired_keys_are_absent
+from core.interaction_storage import (
+    enforce_retired_keys_are_absent as enforce_interaction_store_retired_keys_are_absent,
+)
 from storage.postgres.backend import PostgresStorageBackend
 from storage.postgres.engine import (
     StorageConfigurationError,
@@ -44,6 +47,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.retired_execution_storage_key_ids,
         settings.execution_storage_restore_mode,
     )
+    # ADR-024: a second, independent restore-safety gate for
+    # InteractionStore's own keyring -- in addition to, never instead of,
+    # the ADR-020 call above, since the two keyrings are independently
+    # rotated/retired.
+    enforce_interaction_store_retired_keys_are_absent(
+        settings.interaction_storage_keyring,
+        settings.retired_interaction_store_key_ids,
+        settings.interaction_store_restore_mode,
+    )
     engine = create_storage_engine(settings.database_url)
     # ADR-019 SS3: "failed initialization must fail startup/readiness
     # explicitly; never silently fall back to another database." An
@@ -56,6 +68,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine,
         execution_storage_keyring=settings.execution_storage_keyring,
         default_execution_input_ttl_seconds=settings.execution_input_ttl_seconds,
+        interaction_storage_keyring=settings.interaction_storage_keyring,
+        default_interaction_store_ttl_seconds=settings.interaction_store_ttl_seconds,
     )
     logger.info("storage backend ready")
     try:

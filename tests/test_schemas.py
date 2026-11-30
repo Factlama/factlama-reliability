@@ -6,6 +6,8 @@ from pydantic import ValidationError
 from schemas import (
     Attempt,
     AttemptOutcome,
+    CaptureMode,
+    CapturePolicy,
     Citation,
     Claim,
     ClaimType,
@@ -368,6 +370,63 @@ class TestPolicy:
         )
         assert policy.grounding.minimum == 0.90
         assert policy.hallucination.maximum == 0.05
+
+    def test_interaction_store_defaults_to_metadata_only(self) -> None:
+        """ADR-024 Phase 3: a request that never sets `interaction_store`
+        asks for no InteractionStore content, same as it already gets for
+        `capture.mode` -- the safe default."""
+        policy = Policy(id="default")
+        assert policy.interaction_store.mode == CaptureMode.METADATA_ONLY
+
+    def test_interaction_store_explicit_mode_round_trips(self) -> None:
+        from schemas.policy import InteractionStorePolicy
+
+        policy = Policy(
+            id="opted-in", interaction_store=InteractionStorePolicy(mode=CaptureMode.FULL)
+        )
+        assert policy.interaction_store.mode == CaptureMode.FULL
+
+    def test_interaction_store_independent_of_capture_mode(self) -> None:
+        """`capture.mode` (VerificationResult/telemetry) and
+        `interaction_store.mode` (ADR-024) are deliberately independent
+        knobs -- setting one must not affect the other's default."""
+        from schemas.policy import InteractionStorePolicy
+
+        policy = Policy(id="mixed", capture=CapturePolicy(mode=CaptureMode.FULL))
+        assert policy.interaction_store.mode == CaptureMode.METADATA_ONLY
+
+        policy = Policy(
+            id="mixed-2", interaction_store=InteractionStorePolicy(mode=CaptureMode.FULL)
+        )
+        assert policy.capture.mode == CaptureMode.METADATA_ONLY
+
+
+class TestResolveEffectiveInteractionCaptureMode:
+    """ADR-024 Phase 3: `resolve_effective_interaction_capture_mode` --
+    the effective mode is never more content-rich than either the
+    request's own ask or the tenant's trusted grant alone."""
+
+    def test_effective_mode_is_the_less_rich_of_requested_and_grant(self) -> None:
+        from schemas.policy import resolve_effective_interaction_capture_mode
+
+        assert (
+            resolve_effective_interaction_capture_mode(
+                requested=CaptureMode.FULL, tenant_grant=CaptureMode.METADATA_ONLY
+            )
+            == CaptureMode.METADATA_ONLY
+        )
+        assert (
+            resolve_effective_interaction_capture_mode(
+                requested=CaptureMode.METADATA_ONLY, tenant_grant=CaptureMode.FULL
+            )
+            == CaptureMode.METADATA_ONLY
+        )
+        assert (
+            resolve_effective_interaction_capture_mode(
+                requested=CaptureMode.FULL, tenant_grant=CaptureMode.FULL
+            )
+            == CaptureMode.FULL
+        )
 
 
 class TestInstruction:

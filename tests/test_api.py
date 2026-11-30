@@ -22,14 +22,15 @@ from api.app import (
     get_storage_readiness,
     get_verifier,
 )
-from api.auth import TenantCredentialStore
+from api.auth import TenantCredentialStore, fingerprint_credential
 from api.errors import ApiError, ApiErrorCode
 from api.settings import DEFAULT_MAX_BODY_BYTES, Settings, get_settings
 from core.verifier import Verifier
 from judges.port import CancellationToken, JudgeProvider, JudgeRequest, JudgeResult
 from judges.providers import MockModelProvider
 from schemas.claims import ClaimVerdict
-from schemas.policy import ExecutionStorageMode
+from schemas.interaction_snapshot import InteractionSnapshot
+from schemas.policy import CaptureMode, ExecutionStorageMode
 from schemas.tenancy import TenantContext
 from schemas.verification import (
     AbstentionReason,
@@ -46,6 +47,11 @@ from storage.models import ClaimedJob, Job, JobState, OutboxEvent
 TENANT_ONE_KEY = "key-tenant-one"
 TENANT_ONE_SCOPED_KEY = "key-tenant-one-scoped-to-proj-a"
 TENANT_TWO_KEY = "key-tenant-two"
+TENANT_CAPTURE_KEY = "key-tenant-capture"
+TENANT_CONTENT_READ_KEY = "key-tenant-content-read"
+TENANT_NO_CONTENT_READ_KEY = "key-tenant-no-content-read"
+TENANT_OTHER_CONTENT_READ_KEY = "key-tenant-other-content-read"
+TENANT_CONTENT_READ_DOWNGRADED_KEY = "key-tenant-content-read-downgraded"
 
 
 class FakeStorageBackend:
@@ -62,9 +68,91 @@ class FakeStorageBackend:
         self._idempotency: dict[tuple[str, str, str, str], tuple[str, str]] = {}
         self._results: dict[tuple[str, str], VerificationResult] = {}
         self.cancelled_job_ids: set[str] = set()
+        # ADR-024 Phase 3: records every `write_interaction_snapshot` call
+        # this fake actually received, keyed the same way the real backend
+        # scopes identity -- lets a test assert capture was (or wasn't)
+        # attempted without needing a real database.
+        self.written_snapshots: dict[tuple[str, str, str], InteractionSnapshot] = {}
+        self.raise_on_write_interaction_snapshot: Exception | None = None
+        # ADR-024 Phase 4: separate from `written_snapshots` above (which
+        # carries no scope) -- seeded with an explicit project/application
+        # scope so cross-scope-denial tests have something real to deny.
+        self._content_read_snapshots: dict[
+            tuple[str, str, str], tuple[InteractionSnapshot, str, str]
+        ] = {}
+        self.audit_records: list[dict[str, str]] = []
+        self.raise_on_read_interaction_snapshot_with_audit: Exception | None = None
+
+    def seed_interaction_snapshot_for_content_read(
+        self,
+        tenant_id: str,
+        evaluation_id: str,
+        claim_id: str,
+        snapshot: InteractionSnapshot,
+        *,
+        project_id: str = "proj-a",
+        application_id: str = "app-a",
+    ) -> None:
+        self._content_read_snapshots[(tenant_id, evaluation_id, claim_id)] = (
+            snapshot,
+            project_id,
+            application_id,
+        )
+
+    async def read_interaction_snapshot_with_audit(
+        self,
+        tenant: TenantContext,
+        *,
+        evaluation_id: str,
+        claim_id: str,
+        credential_fingerprint: str,
+        request_id: str,
+    ) -> tuple[InteractionSnapshot, str, str] | None:
+        if self.raise_on_read_interaction_snapshot_with_audit is not None:
+            raise self.raise_on_read_interaction_snapshot_with_audit
+        entry = self._content_read_snapshots.get((tenant.tenant_id, evaluation_id, claim_id))
+        if entry is None:
+            return None
+        snapshot, project_id, application_id = entry
+        if not tenant.authorizes(project_id, application_id):
+            return None
+        self.audit_records.append(
+            {
+                "tenant_id": tenant.tenant_id,
+                "project_id": project_id,
+                "application_id": application_id,
+                "evaluation_id": evaluation_id,
+                "claim_id": claim_id,
+                "snapshot_id": snapshot.snapshot_id,
+                "credential_fingerprint": credential_fingerprint,
+                "request_id": request_id,
+                "outcome": "CONTENT_RELEASED",
+            }
+        )
+        return snapshot, project_id, application_id
 
     def seed_result(self, tenant_id: str, evaluation_id: str, result: VerificationResult) -> None:
         self._results[(tenant_id, evaluation_id)] = result
+
+    async def write_interaction_snapshot(
+        self,
+        tenant: TenantContext,
+        *,
+        evaluation_id: str,
+        claim_id: str,
+        project_id: str,
+        application_id: str,
+        snapshot: InteractionSnapshot,
+        requested_capture_mode: CaptureMode,
+    ) -> None:
+        if self.raise_on_write_interaction_snapshot is not None:
+            raise self.raise_on_write_interaction_snapshot
+        self.written_snapshots[(tenant.tenant_id, evaluation_id, claim_id)] = snapshot
+
+    async def read_interaction_snapshot(
+        self, tenant: TenantContext, *, evaluation_id: str, claim_id: str
+    ) -> InteractionSnapshot | None:
+        return self.written_snapshots.get((tenant.tenant_id, evaluation_id, claim_id))
 
     async def submit_or_get_job(
         self,
@@ -190,6 +278,42 @@ def _build_settings(max_body_bytes: int = 1_000_000) -> Settings:
             ),
             TENANT_ONE_SCOPED_KEY: TenantContext(tenant_id="tenant-one", project_id="proj-a"),
             TENANT_TWO_KEY: TenantContext(tenant_id="tenant-two"),
+            # ADR-024 Phase 3: granted FULL InteractionStore capture, used
+            # only by the sync-route capture-wiring tests below -- kept
+            # separate from TENANT_ONE_KEY so those tests' own grant is
+            # never accidentally widened by an unrelated change here.
+            TENANT_CAPTURE_KEY: TenantContext(
+                tenant_id="tenant-capture", interaction_store_capture_grant=CaptureMode.FULL
+            ),
+            # ADR-024 Phase 4: granted content-read permission, used only by
+            # the content-read-API tests below -- kept separate from other
+            # tenants so this grant is never accidentally implied elsewhere.
+            TENANT_CONTENT_READ_KEY: TenantContext(
+                tenant_id="tenant-content-read",
+                interaction_store_read_grant=True,
+                interaction_store_capture_grant=CaptureMode.FULL,
+            ),
+            TENANT_NO_CONTENT_READ_KEY: TenantContext(
+                tenant_id="tenant-content-read", interaction_store_capture_grant=CaptureMode.FULL
+            ),
+            # Granted read permission, but a different tenant entirely --
+            # proves denial is still scope-checked even for a credential
+            # that does hold the read permission.
+            TENANT_OTHER_CONTENT_READ_KEY: TenantContext(
+                tenant_id="tenant-other-reader",
+                interaction_store_read_grant=True,
+                interaction_store_capture_grant=CaptureMode.FULL,
+            ),
+            # Read-granted, but the capture grant has since been downgraded
+            # to a content-incapable mode -- proves a historical FULL-mode
+            # capture does not stay readable once the operator revokes the
+            # tenant's content-capable ceiling (review finding: the route
+            # must recheck this at read time, not trust the read grant alone).
+            TENANT_CONTENT_READ_DOWNGRADED_KEY: TenantContext(
+                tenant_id="tenant-content-read",
+                interaction_store_read_grant=True,
+                interaction_store_capture_grant=CaptureMode.METADATA_ONLY,
+            ),
         }
     )
     settings.max_body_bytes = max_body_bytes
@@ -286,6 +410,21 @@ class TestTenantCredentialStore:
         store = TenantCredentialStore({"k1": TenantContext(tenant_id="t1")})
         assert store.authenticate(None) is None
         assert store.authenticate("") is None
+
+
+class TestFingerprintCredential:
+    """ADR-024 Phase 4: `fingerprint_credential` is an audit-correlation
+    key, never the raw secret."""
+
+    def test_same_key_produces_the_same_fingerprint(self) -> None:
+        assert fingerprint_credential("secret-key-1") == fingerprint_credential("secret-key-1")
+
+    def test_different_keys_produce_different_fingerprints(self) -> None:
+        assert fingerprint_credential("secret-key-1") != fingerprint_credential("secret-key-2")
+
+    def test_raw_key_never_appears_in_the_fingerprint(self) -> None:
+        raw = "REVIEW_RAW_API_KEY_SENTINEL"
+        assert raw not in fingerprint_credential(raw)
 
 
 class TestSettings:
@@ -651,6 +790,7 @@ class TestAsyncDispatchDoesNotBlockEventLoop:
         app.dependency_overrides[get_verifier] = lambda: Verifier(
             model_provider=_SlowBlockingProvider(delay_seconds=0.3)
         )
+        app.dependency_overrides[get_storage_backend] = lambda: FakeStorageBackend()
         try:
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
@@ -966,3 +1106,187 @@ class TestCancelVerificationJob:
         )
 
         assert response.status_code == 404
+
+
+class TestSyncInteractionCapture:
+    """ADR-024 Phase 3: the synchronous route also writes InteractionStore
+    content for an opted-in tenant/request, and a capture-layer failure
+    never changes what the route returns."""
+
+    def test_opted_in_request_writes_interaction_snapshot(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        body = _valid_body()
+        body["policy"] = {"id": "opted-in", "interaction_store": {"mode": "FULL"}}
+        response = client.post("/v0.1/verifications", json=body, headers=_auth(TENANT_CAPTURE_KEY))
+        assert response.status_code == 200
+        evaluation_id = response.json()["evaluation_id"]
+        claim_id = response.json()["claims"][0]["claim_id"]
+        snapshot = storage_backend.written_snapshots.get(
+            ("tenant-capture", evaluation_id, claim_id)
+        )
+        assert snapshot is not None
+        assert snapshot.claim_text == "Paris is the capital of France."
+
+    def test_non_opted_in_request_writes_nothing(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        response = client.post(
+            "/v0.1/verifications", json=_valid_body(), headers=_auth(TENANT_CAPTURE_KEY)
+        )
+        assert response.status_code == 200
+        assert storage_backend.written_snapshots == {}
+
+    def test_capture_failure_does_not_affect_the_response(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        storage_backend.raise_on_write_interaction_snapshot = RuntimeError("boom")
+        body = _valid_body()
+        body["policy"] = {"id": "opted-in", "interaction_store": {"mode": "FULL"}}
+        response = client.post("/v0.1/verifications", json=body, headers=_auth(TENANT_CAPTURE_KEY))
+        assert response.status_code == 200
+        assert response.json()["claims"][0]["verdict"] == "SUPPORTED"
+        assert storage_backend.written_snapshots == {}
+
+
+class TestInteractionSnapshotContentReadApi:
+    """ADR-024 Phase 4: GET .../interaction-snapshot -- the authorized
+    content-read API. Every denial reason returns the identical NOT_FOUND
+    response, never a distinguishing code."""
+
+    def test_granted_and_in_scope_returns_content_and_audits_it(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        from tests.conformance.conftest import make_interaction_snapshot
+
+        snapshot = make_interaction_snapshot()
+        storage_backend.seed_interaction_snapshot_for_content_read(
+            "tenant-content-read", "eval-1", "c1", snapshot
+        )
+        response = client.get(
+            "/v0.1/verifications/eval-1/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_CONTENT_READ_KEY),
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["claim_text"] == snapshot.claim_text
+        assert body["schema_version"] == "0.1"
+        assert body["tenant_id"] == "tenant-content-read"
+        assert body["project_id"] == "proj-a"
+        assert body["application_id"] == "app-a"
+        assert body["evaluation_id"] == "eval-1"
+        assert body["claim_id"] == "c1"
+        assert len(storage_backend.audit_records) == 1
+        record = storage_backend.audit_records[0]
+        assert record["outcome"] == "CONTENT_RELEASED"
+        assert record["snapshot_id"] == snapshot.snapshot_id
+        assert record["evaluation_id"] == "eval-1"
+        assert record["claim_id"] == "c1"
+
+    def test_capture_grant_downgraded_after_capture_is_not_found(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        """Review finding: a snapshot captured while the tenant's capture
+        grant was FULL must not stay readable once an operator downgrades
+        that grant to METADATA_ONLY -- the route must recheck the *current*
+        capture grant on every read, not trust the read grant alone."""
+        from tests.conformance.conftest import make_interaction_snapshot
+
+        storage_backend.seed_interaction_snapshot_for_content_read(
+            "tenant-content-read", "eval-1", "c1", make_interaction_snapshot()
+        )
+        response = client.get(
+            "/v0.1/verifications/eval-1/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_CONTENT_READ_DOWNGRADED_KEY),
+        )
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NOT_FOUND"
+        assert storage_backend.audit_records == []
+
+    def test_missing_read_grant_is_not_found(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        from tests.conformance.conftest import make_interaction_snapshot
+
+        storage_backend.seed_interaction_snapshot_for_content_read(
+            "tenant-content-read", "eval-1", "c1", make_interaction_snapshot()
+        )
+        response = client.get(
+            "/v0.1/verifications/eval-1/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_NO_CONTENT_READ_KEY),
+        )
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NOT_FOUND"
+        assert storage_backend.audit_records == []
+
+    def test_granted_but_wrong_tenant_is_not_found(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        from tests.conformance.conftest import make_interaction_snapshot
+
+        storage_backend.seed_interaction_snapshot_for_content_read(
+            "tenant-content-read", "eval-1", "c1", make_interaction_snapshot()
+        )
+        response = client.get(
+            "/v0.1/verifications/eval-1/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_OTHER_CONTENT_READ_KEY),
+        )
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NOT_FOUND"
+        assert storage_backend.audit_records == []
+
+    def test_nonexistent_identity_is_not_found(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        response = client.get(
+            "/v0.1/verifications/eval-does-not-exist/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_CONTENT_READ_KEY),
+        )
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NOT_FOUND"
+        assert storage_backend.audit_records == []
+
+    def test_denial_responses_are_indistinguishable(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        """Missing grant, wrong tenant, and nonexistent identity must all
+        produce the same response body shape -- a denial must never
+        disclose which reason applied."""
+        from tests.conformance.conftest import make_interaction_snapshot
+
+        storage_backend.seed_interaction_snapshot_for_content_read(
+            "tenant-content-read", "eval-1", "c1", make_interaction_snapshot()
+        )
+        no_grant = client.get(
+            "/v0.1/verifications/eval-1/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_NO_CONTENT_READ_KEY),
+        )
+        wrong_tenant = client.get(
+            "/v0.1/verifications/eval-1/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_OTHER_CONTENT_READ_KEY),
+        )
+        nonexistent = client.get(
+            "/v0.1/verifications/eval-nope/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_CONTENT_READ_KEY),
+        )
+        assert no_grant.status_code == wrong_tenant.status_code == nonexistent.status_code == 404
+        assert (
+            no_grant.json()["error"]["code"]
+            == wrong_tenant.json()["error"]["code"]
+            == nonexistent.json()["error"]["code"]
+            == "NOT_FOUND"
+        )
+
+    def test_storage_failure_returns_dependency_unavailable_with_no_content(
+        self, client: TestClient, storage_backend: FakeStorageBackend
+    ) -> None:
+        storage_backend.raise_on_read_interaction_snapshot_with_audit = RuntimeError(
+            "PRIVATE_DB_FAILURE_DETAIL"
+        )
+        response = client.get(
+            "/v0.1/verifications/eval-1/claims/c1/interaction-snapshot",
+            headers=_auth(TENANT_CONTENT_READ_KEY),
+        )
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+        assert "PRIVATE_DB_FAILURE_DETAIL" not in response.text
