@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Factlama/factlama-architecture
-          ref: 2a968195b1e03fbec5ce27cd1dd36cc54b25f717
+          ref: 86aea8a4fcbb975e6e76ebee00e6b7418ff2d308
           path: factlama-architecture
 
       # 2026-10-23 G6 review, stage 1 (baseline): tests/conformance/test_outbox_cross_repo_delivery.py
