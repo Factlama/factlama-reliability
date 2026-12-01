@@ -41,7 +41,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Factlama/factlama-observability
-          ref: 3290b8c0d318cc87c582a06317ba898e4854a982
+          ref: e9ee0233447bdc6d7c68c284761c205456e05cd1
           path: factlama-observability
 
       - uses: actions/setup-python@v5
