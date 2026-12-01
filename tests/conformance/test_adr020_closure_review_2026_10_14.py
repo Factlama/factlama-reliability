@@ -102,6 +102,7 @@ async def test_commit_expiry_preserves_completed_attempt_accounting(backend, reg
         job.job_id,
         claimed.fencing_token,
         result,
+        tenant=tenant,
         tenant_id=tenant.tenant_id,
         started_at=started,
         request=req,

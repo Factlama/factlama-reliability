@@ -9,6 +9,7 @@ boundary today rather than trusting a header verbatim. Replacing this with a
 database-backed store later changes only this module, not any route.
 """
 
+import hashlib
 import json
 from typing import Any
 
@@ -40,3 +41,14 @@ class TenantCredentialStore:
         if not api_key:
             return None
         return self._credentials.get(api_key)
+
+
+def fingerprint_credential(api_key: str) -> str:
+    """ADR-024 Phase 4: a stable, non-reversible identifier for an API key,
+    used only in content-access audit records
+    (`interaction_snapshot_access_audit`) so an auditor can correlate
+    repeated access by the same credential without ever persisting the
+    credential's own secret value. A plain SHA-256 is sufficient here --
+    this is an audit correlation key, not a password hash defending
+    against offline guessing of a low-entropy secret."""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]

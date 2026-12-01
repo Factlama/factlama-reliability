@@ -80,6 +80,25 @@ jobs = Table(
     # section 4: "preserving safe metadata and available attempt/usage
     # history" on an operational terminal outcome, not just a factual one.
     Column("terminal_provenance_json", JSONB, nullable=True),
+    # ADR-024 Phase 3: the submitting tenant's trusted
+    # `interaction_store_capture_grant` at submission time, mirrored here
+    # the same way `project_id`/`application_id` already round-trip through
+    # this row -- a `ClaimedJob.tenant` reconstructed by `claim_due_job` from
+    # bare columns has no other way to carry this grant forward to the
+    # worker/commit path, and `storage.postgres.backend.
+    # PostgresStorageBackend.write_interaction_snapshot` deliberately
+    # re-checks the real grant on every call (defense in depth), not merely
+    # a request's own self-asserted mode -- that re-check is meaningless if
+    # the worker can only ever pass it the `TenantContext` field default.
+    # `server_default` matches `CaptureMode.METADATA_ONLY` -- the safe,
+    # no-content-capture default, same value `TenantContext.
+    # interaction_store_capture_grant` itself defaults to.
+    Column(
+        "interaction_store_capture_grant",
+        String(32),
+        nullable=False,
+        server_default="METADATA_ONLY",
+    ),
     # Supports `claim_due_job`'s `(state, lease_expires_at, available_at)`
     # predicate; without it, every claim attempt is a full table scan once
     # the jobs table is non-trivially sized.
@@ -214,4 +233,122 @@ execution_input_tombstones = Table(
     Column("tenant_id", String(128), primary_key=True),
     Column("job_id", String(128), primary_key=True),
     Column("terminated_at", DateTime(timezone=True), nullable=False),
+)
+
+interaction_snapshots = Table(
+    "interaction_snapshots",
+    metadata,
+    # ADR-024 Phase 2: one row per (tenant, evaluation, claim) -- the exact
+    # `InteractionSnapshot` key `contracts/v0.1/schemas/
+    # interaction_snapshot.schema.json` requires. `ciphertext` is
+    # `core.interaction_storage`'s AES-256-GCM output of the governed
+    # (`core.interaction_governance`) content fields only; project_id/
+    # application_id/capture_mode are plaintext scope/governance metadata,
+    # never content. Deliberately a separate table from `job_execution_inputs`
+    # (ADR-020) -- independently keyed, independently retained, per ADR-024's
+    # explicit prohibition on reusing execution-input storage's lifetime or
+    # deletion policy as a shortcut for this one.
+    Column("tenant_id", String(128), primary_key=True),
+    Column("evaluation_id", String(128), primary_key=True),
+    Column("claim_id", String(128), primary_key=True),
+    # Required, not nullable -- the wire contract (interaction_snapshot.
+    # schema.json) requires project_id/application_id as part of this
+    # identity's own key, and `write_interaction_snapshot`/
+    # `delete_interaction_snapshot` need a real value to authorize against
+    # (ADR-024 Phase 2 review finding 2).
+    Column("project_id", String(128), nullable=False),
+    Column("application_id", String(128), nullable=False),
+    Column("key_id", String(64), nullable=False),
+    Column("payload_version", Integer, nullable=False),
+    Column("capture_mode", String(32), nullable=False),
+    # ADR-024 Phase 2 review finding 6: the capture event's own identity/
+    # version/timing, plaintext-queryable without decryption, in addition
+    # to the same values being part of the encrypted InteractionSnapshot
+    # content itself (schemas.interaction_snapshot's own fields) -- both,
+    # not either/or, so a caller can learn "what mode/version captured
+    # this" without a decrypt round-trip, which is the gap the review found.
+    Column("snapshot_id", String(128), nullable=False),
+    Column("capture_version", String(128), nullable=False),
+    # Caller-supplied, evaluation-time capture timestamp -- distinct from
+    # created_at (this row's own insertion time) below. Set once at the
+    # FIRST write for this identity and never updated by a later completion
+    # write (a completion still describes the same original capture event).
+    Column("captured_at", DateTime(timezone=True), nullable=False),
+    # SHA-256 of the governed (post-redaction) content JSON, mirroring this
+    # module's own `_hash_json` idempotency convention for `evaluations`/
+    # `outbox_events`. A repeated write's nonce differs every encryption
+    # (fresh random nonce per call), so ciphertext bytes can never be
+    # compared directly for "is this the same content" -- this plaintext
+    # hash is what `write_interaction_snapshot` actually compares. A hash
+    # digest is not itself content in any privacy-relevant sense.
+    Column("content_hash", String(64), nullable=False),
+    Column("nonce", LargeBinary, nullable=False),
+    Column("ciphertext", LargeBinary, nullable=False),
+    # This row's own insertion time -- operational metadata, NOT the
+    # contract-required captured_at above (ADR-024 Phase 2 review finding 6
+    # named conflating the two as a bug).
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    # Absolute; set once at write from a configured interaction-store TTL
+    # and never updated afterward -- same "no retry or renewal may extend
+    # it" discipline as ADR-020's job_execution_inputs.expires_at.
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    # Supports the independent expiry sweep's "every row past expires_at"
+    # scan (worker.interaction_store_expiry_cleanup) without a full table
+    # scan.
+    Index("ix_interaction_snapshots_expiry", "expires_at"),
+)
+
+interaction_snapshot_tombstones = Table(
+    "interaction_snapshot_tombstones",
+    metadata,
+    # ADR-024 Phase 2 review finding 3: physical deletion alone does not
+    # stop a later, delayed/replayed capture write from resurrecting the
+    # same content under the same identity -- mirrors ADR-020's own
+    # `execution_input_tombstones` exactly: one append-only row per
+    # explicitly deleted (tenant, evaluation, claim), inserted atomically
+    # with `delete_interaction_snapshot`'s own DELETE, and never deleted or
+    # updated again. `write_interaction_snapshot` refuses any write whose
+    # identity has a row here (`storage.errors.InteractionSnapshotRetired`)
+    # -- revocation is permanent, not a one-time delete.
+    Column("tenant_id", String(128), primary_key=True),
+    Column("evaluation_id", String(128), primary_key=True),
+    Column("claim_id", String(128), primary_key=True),
+    Column("deleted_at", DateTime(timezone=True), nullable=False),
+)
+
+interaction_snapshot_access_audit = Table(
+    "interaction_snapshot_access_audit",
+    metadata,
+    # ADR-024 Phase 4: a durable, append-only record of every successful
+    # content release -- never updated or deleted through any application
+    # interface. Inserted in the SAME transaction as the read+decrypt that
+    # produced the content it describes
+    # (`PostgresStorageBackend.read_interaction_snapshot_with_audit`), per
+    # the project owner's explicit direction: auditing is a stated
+    # requirement of this feature, not a best-effort side effect, so a
+    # failure to record this row must fail the read itself rather than
+    # release unaudited content. Only successful releases are recorded --
+    # a denied/not-found request has no snapshot_id to audit by.
+    # Retention: indefinite, no automated purge in this phase -- a
+    # provisional policy, stated plainly rather than silently assumed
+    # (same framing this codebase already uses for other untuned values).
+    Column("audit_id", String(64), primary_key=True),
+    Column("tenant_id", String(128), nullable=False),
+    Column("project_id", String(128), nullable=True),
+    Column("application_id", String(128), nullable=True),
+    Column("evaluation_id", String(128), nullable=False),
+    Column("claim_id", String(128), nullable=False),
+    Column("snapshot_id", String(128), nullable=False),
+    # A stable, non-reversible identifier for the credential that read this
+    # content (`api.auth.fingerprint_credential`) -- never the raw secret.
+    Column("credential_fingerprint", String(64), nullable=False),
+    Column("request_id", String(128), nullable=False),
+    # "CONTENT_RELEASED" today (content left the storage layer) -- not
+    # "VIEWED": a disconnected client may never actually render it. A
+    # plain string column, not an enum/CHECK constraint, since a later
+    # phase may add further outcomes (e.g. a denied-attempt record) this
+    # phase does not produce.
+    Column("outcome", String(32), nullable=False),
+    Column("accessed_at", DateTime(timezone=True), nullable=False),
+    Index("ix_interaction_snapshot_access_audit_tenant", "tenant_id"),
 )

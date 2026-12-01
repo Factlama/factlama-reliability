@@ -21,7 +21,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from testcontainers.community.postgres import PostgresContainer
 
 from core.execution_storage import ExecutionStorageKeyring
-from schemas.policy import ExecutionStorageMode, ExecutionStoragePolicy, Policy
+from core.interaction_storage import InteractionStorageKeyring
+from schemas.claims import ClaimVerdict, RationaleCode
+from schemas.interaction_snapshot import AttemptSnapshot, ContentAvailability, InteractionSnapshot
+from schemas.policy import CaptureMode, ExecutionStorageMode, ExecutionStoragePolicy, Policy
 from schemas.tenancy import TenantContext
 from schemas.verification import (
     AbstentionReason,
@@ -79,10 +82,27 @@ def make_test_execution_storage_keyring() -> ExecutionStorageKeyring:
     )
 
 
+TEST_INTERACTION_STORE_KEY_ID = "test-interaction-v1"
+TEST_INTERACTION_STORE_KEY = b"\x24" * 32  # AES-256; a fixed, known-bad-for-prod test key.
+
+
+def make_test_interaction_storage_keyring() -> InteractionStorageKeyring:
+    """A real, functioning keyring (not a fake/mock) backing every
+    InteractionStore conformance test by default -- same "exercised for
+    real against real Postgres" discipline as
+    `make_test_execution_storage_keyring` above."""
+    return InteractionStorageKeyring(
+        {TEST_INTERACTION_STORE_KEY_ID: TEST_INTERACTION_STORE_KEY},
+        active_key_id=TEST_INTERACTION_STORE_KEY_ID,
+    )
+
+
 @pytest_asyncio.fixture
 async def backend(engine: AsyncEngine) -> PostgresStorageBackend:
     return PostgresStorageBackend(
-        engine, execution_storage_keyring=make_test_execution_storage_keyring()
+        engine,
+        execution_storage_keyring=make_test_execution_storage_keyring(),
+        interaction_storage_keyring=make_test_interaction_storage_keyring(),
     )
 
 
@@ -96,22 +116,30 @@ def make_tenant(
     project_id: str = "proj-a",
     application_id: str = "app-a",
     execution_storage_grant: ExecutionStorageMode = ExecutionStorageMode.DURABLE_ENCRYPTED,
+    interaction_store_capture_grant: CaptureMode = CaptureMode.FULL,
+    interaction_store_read_grant: bool = False,
 ) -> TenantContext:
-    """Granted DURABLE_ENCRYPTED by default -- A3 of the 2026-10-14 ADR-020
-    review: `submit_or_get_job` now also requires the tenant's own trusted
-    grant, not just the request's `policy.execution_storage.mode`
-    (`default_test_execution_storage_policy` below already requests it).
-    Most of this suite is about idempotency/lease/atomicity mechanics, not
-    execution-storage authorization itself, so this default confines that
-    new requirement's blast radius here, the same way the original
-    NO_PERSISTENCE default was confined when it shipped. Tests specifically
-    about tenant authorization pass `execution_storage_grant=NO_PERSISTENCE`
-    explicitly instead of relying on this default."""
+    """Granted DURABLE_ENCRYPTED/FULL by default -- A3 of the 2026-10-14
+    ADR-020 review (and ADR-024's own mirrored reasoning for
+    InteractionStore): `submit_or_get_job`/`write_interaction_snapshot` now
+    also require the tenant's own trusted grant, not just the request's
+    own selection. Most of this suite is about idempotency/lease/atomicity
+    mechanics, not authorization itself, so these permissive defaults
+    confine that requirement's blast radius here. Tests specifically about
+    tenant authorization pass the relevant grant explicitly instead of
+    relying on these defaults.
+
+    `interaction_store_read_grant` defaults to `False` (unlike the capture
+    grant above) -- ADR-024 Phase 4's content-read permission is a distinct
+    gate most of this suite has nothing to do with; tests specifically
+    about the content-read API pass it explicitly."""
     return TenantContext(
         tenant_id=tenant_id,
         project_id=project_id,
         application_id=application_id,
         execution_storage_grant=execution_storage_grant,
+        interaction_store_capture_grant=interaction_store_capture_grant,
+        interaction_store_read_grant=interaction_store_read_grant,
     )
 
 
@@ -179,6 +207,42 @@ def make_result(
             started_at=now,
             completed_at=now,
         ),
+    )
+
+
+def make_interaction_snapshot(
+    *,
+    claim_text: str = "PRIVATE_SENTINEL_CLAIM_TEXT",
+    final_verdict: ClaimVerdict = ClaimVerdict.SUPPORTED,
+    final_evidence_ids: list[str] | None = None,
+) -> InteractionSnapshot:
+    """A minimal, validly-shaped `InteractionSnapshot` (one COMPLETED
+    attempt, real content throughout) for exercising the InteractionStore
+    boundary -- ADR-024 Phase 2's analog of `make_result` above. Governance
+    (`core.interaction_governance.govern_interaction_snapshot`) is applied
+    by `PostgresStorageBackend.write_interaction_snapshot` itself, not by
+    this factory -- tests pass this real, FULL-shaped snapshot regardless
+    of the capture mode they're exercising."""
+    evidence_ids = final_evidence_ids if final_evidence_ids is not None else ["doc-1"]
+    return InteractionSnapshot(
+        claim_text_status=ContentAvailability.PRESENT,
+        claim_text=claim_text,
+        attempts=[
+            AttemptSnapshot(
+                attempt_id="att-1",
+                verdict=final_verdict,
+                rationale_code=RationaleCode.DIRECT_SUPPORT,
+                evidence_sent_status=ContentAvailability.PRESENT,
+                evidence_sent=[],
+                evidence_cited_status=ContentAvailability.PRESENT,
+                evidence_cited_ids=evidence_ids,
+            )
+        ],
+        final_verdict=final_verdict,
+        final_rationale_code=RationaleCode.DIRECT_SUPPORT,
+        final_evidence_ids_status=ContentAvailability.PRESENT,
+        final_evidence_ids=evidence_ids,
+        caller_citations_status=ContentAvailability.NOT_CAPTURED,
     )
 
 

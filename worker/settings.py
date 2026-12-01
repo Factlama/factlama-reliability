@@ -11,6 +11,9 @@ from core.execution_storage import (
     parse_restore_mode,
     parse_retired_key_ids,
 )
+from core.interaction_storage import InteractionStorageKeyring
+from core.interaction_storage import parse_restore_mode as parse_interaction_restore_mode
+from core.interaction_storage import parse_retired_key_ids as parse_interaction_retired_key_ids
 
 DEFAULT_LEASE_DURATION_SECONDS = 120.0
 """How long a claimed job's lease lasts before it is eligible for reclaim
@@ -43,6 +46,14 @@ DEFAULT_OBSERVABILITY_INGRESS_TIMEOUT_SECONDS = 10.0
 # the owning job's state -- this is what bounds retention even when
 # workers stop entirely and a job never reaches a terminal state.
 DEFAULT_EXECUTION_INPUT_SWEEP_INTERVAL_SECONDS = 30.0
+
+# ADR-024: same role as DEFAULT_EXECUTION_INPUT_SWEEP_INTERVAL_SECONDS
+# above, for the independent interaction_snapshots expiry-cleanup loop.
+DEFAULT_INTERACTION_STORE_SWEEP_INTERVAL_SECONDS = 30.0
+
+# ADR-024: InteractionSnapshot's own absolute retention -- same provisional
+# framing as api/settings.py's DEFAULT_INTERACTION_STORE_TTL_SECONDS.
+DEFAULT_INTERACTION_STORE_TTL_SECONDS = 3600
 
 
 class WorkerSettings:
@@ -110,6 +121,37 @@ class WorkerSettings:
         # construction (not at use time) on an unrecognized value.
         self.execution_storage_restore_mode = parse_restore_mode(
             os.environ.get("FACTLAMA_EXECUTION_STORAGE_RESTORE_MODE")
+        )
+        self.interaction_store_sweep_interval_seconds = float(
+            os.environ.get(
+                "FACTLAMA_WORKER_INTERACTION_STORE_SWEEP_INTERVAL_SECONDS",
+                DEFAULT_INTERACTION_STORE_SWEEP_INTERVAL_SECONDS,
+            )
+        )
+        self.interaction_store_ttl_seconds = int(
+            os.environ.get(
+                "FACTLAMA_INTERACTION_STORE_TTL_SECONDS", DEFAULT_INTERACTION_STORE_TTL_SECONDS
+            )
+        )
+        # ADR-024: this worker needs this to decrypt InteractionSnapshot
+        # content at read time -- same env vars as api/settings.py, so both
+        # processes resolve the same keys. Independently keyed from
+        # execution-storage above.
+        self.interaction_storage_keyring = InteractionStorageKeyring.from_env(
+            os.environ.get("FACTLAMA_INTERACTION_STORE_KEYS"),
+            os.environ.get("FACTLAMA_INTERACTION_STORE_ACTIVE_KEY_ID"),
+        )
+        # ADR-024's own mandatory restore procedure, enforced mechanically
+        # at startup -- see `core.interaction_storage.
+        # enforce_retired_keys_are_absent`, called from `worker/bootstrap.py`
+        # and `worker/interaction_store_expiry_cleanup_bootstrap.py`, in
+        # addition to (never instead of) the existing ADR-020 call. Empty/
+        # missing in normal operation.
+        self.retired_interaction_store_key_ids = parse_interaction_retired_key_ids(
+            os.environ.get("FACTLAMA_INTERACTION_STORE_RETIRED_KEY_IDS")
+        )
+        self.interaction_store_restore_mode = parse_interaction_restore_mode(
+            os.environ.get("FACTLAMA_INTERACTION_STORE_RESTORE_MODE")
         )
         # G6 handoff: the base URL of Observability's internal ingress
         # (e.g. "https://observability.internal:8000"). Left unset, outbox

@@ -94,6 +94,39 @@ class ExecutionInputExpired(StorageError):
     `PostgresStorageBackend._terminalize_unusable_claim`."""
 
 
+class InteractionCaptureNotAuthorized(StorageError):
+    """ADR-024: raised by `write_interaction_snapshot` when the effective
+    interaction-store capture mode (the request's own ask intersected
+    against the tenant's trusted `interaction_store_capture_grant`, per
+    `schemas.policy.resolve_effective_interaction_capture_mode`) is `NONE`
+    or `METADATA_ONLY` -- the real backstop against persisting content
+    under a tier that must never carry it, independent of whatever caller
+    already checked. No `interaction_snapshots` row is created; this is
+    raised before any insert, not after a partial write."""
+
+
+class InteractionSnapshotConflict(StorageError):
+    """ADR-024: raised by `write_interaction_snapshot` when a second write
+    for the same `(tenant, evaluation, claim)` identity asserts different,
+    already-*resolved* content than what is already stored -- after
+    `core.interaction_governance.merge_interaction_snapshots` (ADR-024
+    Phase 2 review finding 5) has already given the write every benefit of
+    the doubt: a byte-identical retry is a no-op, and a field legitimately
+    completing from `PENDING_CAPTURE`/`TEMPORARILY_UNAVAILABLE` to a
+    resolved state is merged in, not rejected. This is raised only when a
+    field that was already resolved is asked to become something else --
+    a genuine conflicting rewrite, not a completion."""
+
+
+class InteractionSnapshotCorrupted(StorageError):
+    """ADR-024: raised by `read_interaction_snapshot` when a stored
+    `interaction_snapshots` row's ciphertext fails authenticated
+    decryption -- tampered, wrong key, or bound to a different tenant/
+    evaluation/claim than the caller is reading. Never falls back to an
+    empty/placeholder snapshot as if it were real; the caller sees this
+    exception, not silently-missing content."""
+
+
 class ExecutionInputCorrupted(StorageError):
     """ADR-020: previously raised directly by `claim_due_job` when a
     `DURABLE_ENCRYPTED` job's stored ciphertext failed authenticated

@@ -24,22 +24,29 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from api.auth import fingerprint_credential
 from api.bootstrap import check_storage_ready, lifespan
 from api.errors import ApiError, ApiErrorCode
 from api.settings import Settings, get_settings
 from core.routing_profiles import effective_job_deadline_seconds
 from core.verifier import Verifier, get_default_verifier
-from schemas.policy import ExecutionStorageMode, resolve_effective_execution_storage_mode
+from schemas.policy import (
+    CaptureMode,
+    ExecutionStorageMode,
+    resolve_effective_execution_storage_mode,
+)
 from schemas.tenancy import TenantContext
 from schemas.verification import VerificationRequest
 from storage.backend import StorageBackend
 from storage.errors import ExecutionStorageNotAuthorized, JobConflict, JobNotFound
+from storage.interaction_capture import capture_interactions
 from storage.models import Job
 
 logger = logging.getLogger(__name__)
@@ -89,6 +96,24 @@ def authenticate(
     if tenant_context is None:
         raise ApiError(ApiErrorCode.UNAUTHENTICATED, "missing or invalid API key")
     return tenant_context
+
+
+def authenticate_for_content_read(
+    settings: Annotated[Settings, Depends(get_settings)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> tuple[TenantContext, str]:
+    """ADR-024 Phase 4: same authentication as `authenticate()` above, plus
+    a stable, non-reversible fingerprint of the raw credential
+    (`api.auth.fingerprint_credential`) for content-access audit records --
+    the audit trail must identify which credential released content
+    without ever persisting the credential's own secret value. A separate
+    dependency rather than widening `authenticate()`/`TenantContext` itself,
+    since no other route needs this fingerprint."""
+    api_key = _extract_bearer_token(authorization)
+    tenant_context = settings.tenant_store.authenticate(api_key)
+    if tenant_context is None or api_key is None:
+        raise ApiError(ApiErrorCode.UNAUTHENTICATED, "missing or invalid API key")
+    return tenant_context, fingerprint_credential(api_key)
 
 
 @app.exception_handler(ApiError)
@@ -246,6 +271,7 @@ async def create_verification(
     tenant_context: Annotated[TenantContext, Depends(authenticate)],
     settings: Annotated[Settings, Depends(get_settings)],
     verifier: Annotated[Verifier, Depends(get_verifier)],
+    storage_backend: Annotated[StorageBackend, Depends(get_storage_backend)],
 ) -> JSONResponse:
     _require_json_content_type(request)
     _enforce_content_length_limit(request, settings.max_body_bytes)
@@ -262,6 +288,15 @@ async def create_verification(
     result = await run_in_threadpool(
         verifier.verify, verification_request, tenant_id=tenant_context.tenant_id
     )
+    # ADR-024 Phase 3: best-effort InteractionStore capture, after the full
+    # result is already computed -- never before, and never allowed to
+    # change what is returned below. Uses the SAME `result` the response
+    # below echoes (never a capture.mode-governed copy -- there is no
+    # governance pass on the sync response at all; CONTRACTS.md: "The
+    # immediate response may contain claim text even when persistence is
+    # metadata-only"). A capture failure is logged and swallowed inside
+    # `capture_interactions` itself -- it can never affect this response.
+    await capture_interactions(storage_backend, tenant_context, verification_request, result)
     # exclude_none: contracts/v0.1 requires several optional fields (e.g. an
     # unmeasured ScoreValue.value) to be absent, not present as null -- see
     # CONTRACTS.md: "null means known absent; omitted means not supplied."
@@ -390,6 +425,101 @@ async def get_verification_result(
     if result is None:
         raise ApiError(ApiErrorCode.NOT_FOUND, "evaluation not found")
     return JSONResponse(status_code=200, content=result.model_dump(mode="json", exclude_none=True))
+
+
+@app.get("/v0.1/verifications/{evaluation_id}/claims/{claim_id}/interaction-snapshot")
+async def get_interaction_snapshot(
+    evaluation_id: str,
+    claim_id: str,
+    auth: Annotated[tuple[TenantContext, str], Depends(authenticate_for_content_read)],
+    storage_backend: Annotated[StorageBackend, Depends(get_storage_backend)],
+) -> JSONResponse:
+    """ADR-024 Phase 4: the authorized content-read API. Three gates,
+    checked in this order, all independent of the telemetry/metadata
+    credential check `authenticate()` already performed:
+
+    1. `tenant_context.interaction_store_read_grant` -- a distinct,
+       trusted, operator-configured permission, never implied by being
+       authorized for telemetry/metadata APIs and never derived from this
+       request. Checked before any storage call, so an ungranted
+       credential never even reaches a query.
+    2. `tenant_context.interaction_store_capture_grant` -- rechecked at
+       read time, not at capture time. A snapshot captured while the
+       tenant's grant was `FULL` must not remain readable once an
+       operator downgrades that grant to `NONE`/`METADATA_ONLY`: those
+       two modes never produce real content (`core.interaction_governance`),
+       so a tenant currently ceilinged there has no standing claim to read
+       content captured under a since-revoked, more permissive ceiling.
+       `REDACTED` is still content-capable (a redaction placeholder is
+       still "content" by this schema's own `ContentAvailability` split)
+       and remains readable.
+    3. `read_interaction_snapshot_with_audit`'s own scope/expiry check
+       (tenant/project/application/evaluation/claim, exact match,
+       rechecked fresh on this call -- a known evaluation/claim ID is
+       never itself authorization).
+
+    Every denial from any gate, plus a genuinely nonexistent identity,
+    returns the identical `NOT_FOUND` -- never a distinguishing
+    `FORBIDDEN` -- so a response never discloses whether another scope's
+    content exists (CONTRACTS.md). A storage/transaction failure is
+    reported as `DEPENDENCY_UNAVAILABLE` with no content and no exception
+    text -- per the project owner's explicit direction, content is never
+    released without its audit record also having durably committed.
+    """
+    tenant_context, credential_fingerprint = auth
+    if not tenant_context.interaction_store_read_grant:
+        raise ApiError(ApiErrorCode.NOT_FOUND, "not found")
+    if tenant_context.interaction_store_capture_grant in (
+        CaptureMode.NONE,
+        CaptureMode.METADATA_ONLY,
+    ):
+        raise ApiError(ApiErrorCode.NOT_FOUND, "not found")
+    request_id = f"req_{uuid4().hex}"
+    try:
+        result = await storage_backend.read_interaction_snapshot_with_audit(
+            tenant_context,
+            evaluation_id=evaluation_id,
+            claim_id=claim_id,
+            credential_fingerprint=credential_fingerprint,
+            request_id=request_id,
+        )
+    except Exception as exc:
+        logger.error(
+            "Content-read request %s for evaluation %s claim %s failed (%s)",
+            request_id,
+            evaluation_id,
+            claim_id,
+            type(exc).__name__,
+        )
+        raise ApiError(
+            ApiErrorCode.DEPENDENCY_UNAVAILABLE,
+            "content temporarily unavailable",
+            request_id=request_id,
+        ) from exc
+    if result is None:
+        raise ApiError(ApiErrorCode.NOT_FOUND, "not found", request_id=request_id)
+    snapshot, project_id, application_id = result
+    # `InteractionSnapshot` deliberately excludes its own lookup-key scope
+    # (schemas/interaction_snapshot.py's docstring) -- the wire contract
+    # (interaction_snapshot.schema.json) requires it at the top level
+    # regardless, so it is added here from trusted identity (tenant_id)
+    # and this row's own stored scope (project_id/application_id, never
+    # tenant_context's, which may be the broader whole-tenant grant) and
+    # from the exact evaluation_id/claim_id this row was matched against.
+    body: dict[str, Any] = {
+        "schema_version": "0.1",
+        "tenant_id": tenant_context.tenant_id,
+        "project_id": project_id,
+        "application_id": application_id,
+        "evaluation_id": evaluation_id,
+        "claim_id": claim_id,
+        **snapshot.model_dump(mode="json", exclude_none=True),
+    }
+    # Review finding: content served from this route must never be
+    # browser/proxy-cached, since a grant revocation or snapshot deletion
+    # after the fact must take effect on the very next request, not wait
+    # out a stale cached copy.
+    return JSONResponse(status_code=200, content=body, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/v0.1/verification-jobs/{job_id}/cancel")

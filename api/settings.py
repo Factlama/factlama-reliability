@@ -12,6 +12,9 @@ from core.execution_storage import (
     parse_restore_mode,
     parse_retired_key_ids,
 )
+from core.interaction_storage import InteractionStorageKeyring
+from core.interaction_storage import parse_restore_mode as parse_interaction_restore_mode
+from core.interaction_storage import parse_retired_key_ids as parse_interaction_retired_key_ids
 
 # One answer plus its supplied evidence is not expected to approach this;
 # a request this large is already pathological before any cap on claim or
@@ -29,6 +32,12 @@ DEFAULT_JOB_DEADLINE_SECONDS = 300
 # retries, short enough that an abandoned job's input does not outlive its
 # own usefulness by much. No retry or lease renewal may extend this once set.
 DEFAULT_EXECUTION_INPUT_TTL_SECONDS = 3600
+
+# ADR-024: InteractionSnapshot's own absolute retention, set once at write.
+# Provisional -- not a number ADR-024 itself specifies; a real default is a
+# product/retention-policy decision, same "flagged as provisional, not an
+# ADR-specified number" treatment Phase 1 gave its schema size bounds.
+DEFAULT_INTERACTION_STORE_TTL_SECONDS = 3600
 
 
 class Settings:
@@ -71,6 +80,31 @@ class Settings:
         # construction (not at use time) on an unrecognized value.
         self.execution_storage_restore_mode = parse_restore_mode(
             os.environ.get("FACTLAMA_EXECUTION_STORAGE_RESTORE_MODE")
+        )
+        self.interaction_store_ttl_seconds = int(
+            os.environ.get(
+                "FACTLAMA_INTERACTION_STORE_TTL_SECONDS", DEFAULT_INTERACTION_STORE_TTL_SECONDS
+            )
+        )
+        # ADR-024: independently keyed from execution-storage above -- only
+        # consumed by `api/bootstrap.py` when constructing the real
+        # `PostgresStorageBackend`. An empty/missing keyring is valid here
+        # (fails loudly only if an InteractionStore write actually needs
+        # it, per InteractionStorageKeyring's own fail-closed design).
+        self.interaction_storage_keyring = InteractionStorageKeyring.from_env(
+            os.environ.get("FACTLAMA_INTERACTION_STORE_KEYS"),
+            os.environ.get("FACTLAMA_INTERACTION_STORE_ACTIVE_KEY_ID"),
+        )
+        # ADR-024's own mandatory restore procedure, enforced mechanically
+        # at startup -- see `core.interaction_storage.
+        # enforce_retired_keys_are_absent`, called from `api/bootstrap.py`
+        # in addition to (never instead of) the existing ADR-020 call.
+        # Empty/missing in normal operation.
+        self.retired_interaction_store_key_ids = parse_interaction_retired_key_ids(
+            os.environ.get("FACTLAMA_INTERACTION_STORE_RETIRED_KEY_IDS")
+        )
+        self.interaction_store_restore_mode = parse_interaction_restore_mode(
+            os.environ.get("FACTLAMA_INTERACTION_STORE_RESTORE_MODE")
         )
 
 
