@@ -105,6 +105,9 @@ def event_to_reliability_event_json(event: OutboxEvent) -> dict[str, Any]:
         "claim_summary": (
             event.claim_summary.to_wire_json() if event.claim_summary is not None else None
         ),
+        "judge_summary": event.judge_summary.model_dump(mode="json")
+        if event.judge_summary is not None
+        else None,
     }
     return {k: v for k, v in payload.items() if v is not None}
 

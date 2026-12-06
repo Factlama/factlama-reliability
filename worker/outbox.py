@@ -6,13 +6,30 @@ Observability's ingress (G6, not yet built) from a committed
 """
 
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 
-from schemas.verification import AttemptOutcome, VerificationResult
+from core.scoring import contributing_attempts
+from schemas.judge_routing import JudgeSummary
+from schemas.verification import Attempt, VerificationResult
 from storage.models import CLAIM_FINDING_STATUSES, ClaimFinding, ClaimSummary, OutboxEvent
 
 _NONE_CALIBRATION_CLASS = "NONE"
 _MIXED = "MIXED"
+
+
+def _contributing(result: VerificationResult) -> list[Attempt]:
+    """The completed attempts that supplied this result's final claim
+    findings -- `core.scoring.contributing_attempts` is the single
+    definition, so an event's calibration and qualification describe the
+    same evaluators the result's own scores were stamped with. ADR-026
+    finding 4: for a staged result that includes a deterministic stage,
+    this restores the baseline class the LLM-only `provenance.attempts`
+    list cannot express, and reports MIXED when both stages contributed
+    different classes."""
+    return contributing_attempts(
+        result.claims, result.provenance.attempts, result.provenance.deterministic_attempts
+    )
 
 
 def _calibration_fields(result: VerificationResult) -> tuple[str, list[str]]:
@@ -22,13 +39,7 @@ def _calibration_fields(result: VerificationResult) -> tuple[str, list[str]]:
     judgment -- a `FAILED` dispatch attempt's calibration_class describes
     the provider that failed, not a judgment that contributed to this
     result."""
-    classes = sorted(
-        {
-            a.calibration_class
-            for a in result.provenance.attempts
-            if a.outcome == AttemptOutcome.COMPLETED
-        }
-    )
+    classes = sorted({a.calibration_class for a in _contributing(result)})
     if not classes:
         return _NONE_CALIBRATION_CLASS, []
     if len(classes) == 1:
@@ -39,13 +50,7 @@ def _calibration_fields(result: VerificationResult) -> tuple[str, list[str]]:
 def _qualification_status(result: VerificationResult) -> str:
     """Same MIXED convention as calibration_class
     (`common.schema.json`'s `QualificationStatusOrMixed`)."""
-    statuses = sorted(
-        {
-            a.qualification_status.value
-            for a in result.provenance.attempts
-            if a.outcome == AttemptOutcome.COMPLETED
-        }
-    )
+    statuses = sorted({a.qualification_status.value for a in _contributing(result)})
     if not statuses:
         return "UNQUALIFIED"
     if len(statuses) == 1:
@@ -81,6 +86,26 @@ def _claim_summary(result: VerificationResult) -> ClaimSummary:
     return ClaimSummary(total_claim_count=len(result.claims), findings=findings)
 
 
+def _judge_summary(result: VerificationResult) -> JudgeSummary | None:
+    routing = result.provenance.judge_routing
+    coverage = result.provenance.judge_coverage
+    if routing is None or coverage is None:
+        return None
+    stages = [claim.assessment.judge for claim in result.claims if claim.assessment is not None]
+    counts = Counter(stage.status for stage in stages)
+    return JudgeSummary(
+        mode=routing.mode,
+        coverage=coverage,
+        judged=counts["JUDGED"],
+        unavailable=counts["UNAVAILABLE"],
+        failed=counts["FAILED"],
+        uncertain=counts["UNCERTAIN"],
+        budget_exhausted=sum(
+            stage.status == "UNAVAILABLE" and stage.reason == "BUDGET_EXHAUSTED" for stage in stages
+        ),
+    )
+
+
 def build_outbox_event(result: VerificationResult) -> OutboxEvent:
     calibration_class, calibration_classes = _calibration_fields(result)
     return OutboxEvent(
@@ -103,4 +128,5 @@ def build_outbox_event(result: VerificationResult) -> OutboxEvent:
         span_id=result.span_id,
         calibration_classes=calibration_classes,
         claim_summary=_claim_summary(result),
+        judge_summary=_judge_summary(result),
     )

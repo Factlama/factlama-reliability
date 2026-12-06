@@ -2,14 +2,20 @@
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from schemas.citation import Citation
 from schemas.claims import Claim, ClaimVerification
 from schemas.evidence import Evidence
 from schemas.instruction import Instruction
+from schemas.judge_routing import (
+    JudgeCoverage,
+    JudgeEvidenceSelection,
+    JudgeProfileRequest,
+    JudgeRoutingDecision,
+)
 from schemas.policy import Policy, PolicyDecision
 from schemas.tools import ToolExecution
 
@@ -166,6 +172,12 @@ class Attempt(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     attempt_id: str
+    claim_id: str | None = None
+    send_state: Literal["NOT_SENT", "SENT", "UNKNOWN"] | None = None
+    profile_id: str | None = None
+    prompt_version: str | None = None
+    verdict_schema_version: str | None = None
+    evidence_selection: JudgeEvidenceSelection | None = None
     provider_id: str
     model_id: str | None = None
     pinned_model_version: str | None = None
@@ -177,6 +189,15 @@ class Attempt(BaseModel):
     started_at: datetime
     completed_at: datetime
     usage: Usage = Field(default_factory=Usage)
+
+
+class BudgetCapabilitySelection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    capability: Literal["AGGREGATE_AUTHORITY", "PER_EVALUATION_ONLY"]
+    policy_id: str
+    policy_version: str
+    authorization_id: str | None = None
 
 
 class Provenance(BaseModel):
@@ -192,9 +213,57 @@ class Provenance(BaseModel):
     application_context_version: str | None = Field(
         None, description="Application generation-context revision supplied with the request"
     )
+    judge_routing: JudgeRoutingDecision | None = None
+    judge_coverage: JudgeCoverage | None = None
+    budget_capability: BudgetCapabilitySelection | None = None
     started_at: datetime
     completed_at: datetime
     attempts: list[Attempt] = Field(default_factory=list)
+    deterministic_attempts: list[Attempt] | None = Field(
+        None,
+        description=(
+            "ADR-026 finding 4: baseline evaluator attempts, each linked to the claim it "
+            "assessed. Separate from `attempts`, which a staged result reserves for LLM "
+            "dispatches that budget reconciliation counts. Omitted entirely (never an empty "
+            "list) when there is nothing to record, so existing results are unchanged"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_deterministic_attempts(self) -> "Provenance":
+        """A deterministic attempt is not a dispatch: it must identify its
+        claim, and it must not claim a send state or any judge
+        profile/prompt/verdict-schema/evidence-selection field.
+
+        An attempt ID identifies one attempt across the whole result, never
+        one per claim -- repeating an ID on two claims would make one
+        assessment look like the source of both findings. Identities stay
+        disjoint from `attempts` too, so a reader can never double-count
+        one attempt as both a baseline assessment and a billable send."""
+        recorded = self.deterministic_attempts
+        if recorded is None:
+            return self
+        if not recorded:
+            raise ValueError("deterministic_attempts must be omitted rather than empty")
+        seen = {attempt.attempt_id for attempt in self.attempts}
+        for attempt in recorded:
+            if attempt.claim_id is None:
+                raise ValueError("every deterministic attempt must identify its claim")
+            if (
+                attempt.send_state is not None
+                or attempt.profile_id is not None
+                or attempt.prompt_version is not None
+                or attempt.verdict_schema_version is not None
+                or attempt.evidence_selection is not None
+            ):
+                raise ValueError("a deterministic attempt cannot carry judge dispatch fields")
+            if attempt.attempt_id in seen:
+                raise ValueError(
+                    "every attempt ID must be unique across the result, and a deterministic "
+                    "attempt cannot reuse a dispatch attempt ID"
+                )
+            seen.add(attempt.attempt_id)
+        return self
 
 
 class Violation(BaseModel):
@@ -292,6 +361,9 @@ class VerificationRequest(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
         description="Opaque application generation-context revision, independent of prompt_version",
     )
+    force_judge_call: StrictBool | None = None
+    disable_judge_call: StrictBool | None = None
+    judge_profile: JudgeProfileRequest | None = None
     metadata: dict[str, Any] = Field(default_factory=dict, description="Application metadata")
 
     @model_validator(mode="before")
@@ -305,6 +377,12 @@ class VerificationRequest(BaseModel):
                 "VerificationRequest must not carry tenant_id; tenant identity comes "
                 "from authenticated ingress context, never a client-supplied field"
             )
+        if isinstance(data, dict) and "evaluation_budget_authorization" in data:
+            raise ValueError(
+                "evaluation_budget_authorization is only accepted from trusted application integration"
+            )
+        if isinstance(data, dict) and "judge_budget_principal" in data:
+            raise ValueError("judge_budget_principal comes from authenticated application context")
         return data
 
     @model_validator(mode="before")
@@ -317,6 +395,15 @@ class VerificationRequest(BaseModel):
             and data["application_context_version"] is None
         ):
             raise ValueError("application_context_version must be omitted or a revision ID")
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_null_judge_controls(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for field in ("force_judge_call", "disable_judge_call", "judge_profile"):
+                if field in data and data[field] is None:
+                    raise ValueError(f"{field} must be omitted or supplied with a value")
         return data
 
     @model_validator(mode="after")
@@ -360,6 +447,10 @@ class VerificationRequest(BaseModel):
         before the Verifier ever sees it."""
         if self.claims:
             ids = [c.claim_id for c in self.claims]
+            if any(not 1 <= len(claim_id) <= 128 for claim_id in ids):
+                raise ValueError(
+                    "VerificationRequest.claims require claim_id values of 1 to 128 characters"
+                )
             if len(ids) != len(set(ids)):
                 raise ValueError("VerificationRequest.claims must have unique claim_id values")
         return self
@@ -374,6 +465,10 @@ class VerificationRequest(BaseModel):
         another instead of failing loudly."""
         if self.evidence:
             ids = [e.evidence_id for e in self.evidence]
+            if any(not 1 <= len(evidence_id) <= 128 for evidence_id in ids):
+                raise ValueError(
+                    "VerificationRequest.evidence require evidence_id values of 1 to 128 characters"
+                )
             if len(ids) != len(set(ids)):
                 raise ValueError("VerificationRequest.evidence must have unique evidence_id values")
         return self

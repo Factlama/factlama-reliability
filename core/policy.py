@@ -96,6 +96,7 @@ class PolicyEngine:
         has_citations: bool = True,
         mode: VerificationMode | None = None,
         application_id: str | None = None,
+        retained_contradiction: bool = False,
     ) -> PolicyDecisionDraft:
         """Same evaluation as `evaluate()`, plus ADR-023's `matched_rule_id`
         and `inputs_used` -- computed alongside the action, from the same
@@ -108,10 +109,22 @@ class PolicyEngine:
         separate parameter, since it already travels on the Policy object)
         is the one of the three that drives real behavior: see the
         escalate_risk_tiers check below.
+
+        `retained_contradiction` (ADR-026 review finding 1) says the caller
+        published `PARTIAL` only because incomplete judge coverage held the
+        aggregate open, while a final claim finding is still
+        `CONTRADICTED`. The factual verdict and coverage stay exactly as
+        published; only the advisory action takes the failure path, so a
+        retained contradiction cannot reach a caller labeled `PASS` because
+        some *other* claim's judge stage did not finish. The action still
+        resolves through `policy.actions.on_failure`, so an explicit tenant
+        `on_failure=PASS` is honored exactly as it is for an ordinary FAIL.
         """
         policy = policy or Policy(id="default")
         additional_violations: list[Violation] = []
         inputs_used: list[str] = ["VERDICT"]
+        if retained_contradiction:
+            inputs_used += ["JUDGE_COVERAGE:INCOMPLETE", "CLAIM_VERDICT:CONTRADICTED"]
         for dimension in _SCORE_DIMENSIONS_INSPECTED:
             if scores.get(dimension) is not None:
                 inputs_used.append(f"SCORE:{dimension}")
@@ -235,9 +248,16 @@ class PolicyEngine:
             v.code == "TOOL_ERROR" for v in all_violations
         )
 
-        effective_verdict = OverallVerdict.FAIL if force_fail else verdict
+        effective_verdict = OverallVerdict.FAIL if force_fail or retained_contradiction else verdict
         action = self._determine_action(effective_verdict, policy)
-        matched_rule_id = "TOOL_ERROR_FORCES_FAIL" if force_fail else self._default_rule_id(verdict)
+        if force_fail:
+            # A tool error that policy says must fail is the more specific
+            # signal; it keeps its own rule ID when both apply.
+            matched_rule_id = "TOOL_ERROR_FORCES_FAIL"
+        elif retained_contradiction:
+            matched_rule_id = "RETAINED_CONTRADICTION_FORCES_ON_FAILURE"
+        else:
+            matched_rule_id = self._default_rule_id(verdict)
 
         # EPIC-08 risk/cost routing: a tenant-named risk tier (policy.
         # risk_tier) can force at least HUMAN_REVIEW even when the verdict-

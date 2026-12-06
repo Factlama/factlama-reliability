@@ -35,7 +35,13 @@ from api.auth import fingerprint_credential
 from api.bootstrap import check_storage_ready, lifespan
 from api.errors import ApiError, ApiErrorCode
 from api.settings import Settings, get_settings
+from core.evaluation_logging import log_evaluation
 from core.routing_profiles import effective_job_deadline_seconds
+from core.selective_verification import (
+    SelectiveVerifier,
+    explicit_judge_controls,
+    local_selective_verifier,
+)
 from core.verifier import Verifier, get_default_verifier
 from schemas.policy import (
     CaptureMode,
@@ -285,9 +291,15 @@ async def create_verification(
     # this coroutine would block the whole event loop for every other
     # in-flight request; dispatching it to Starlette's thread pool keeps the
     # loop free.
-    result = await run_in_threadpool(
-        verifier.verify, verification_request, tenant_id=tenant_context.tenant_id
-    )
+    selective: SelectiveVerifier | None = getattr(request.app.state, "selective_verifier", None)
+    if selective is None and explicit_judge_controls(verification_request):
+        selective = local_selective_verifier()
+    if selective is None:
+        result = await run_in_threadpool(
+            verifier.verify, verification_request, tenant_id=tenant_context.tenant_id
+        )
+    else:
+        result = await selective.verify(verification_request, tenant_context)
     # ADR-024 Phase 3: best-effort InteractionStore capture, after the full
     # result is already computed -- never before, and never allowed to
     # change what is returned below. Uses the SAME `result` the response
@@ -297,6 +309,7 @@ async def create_verification(
     # metadata-only"). A capture failure is logged and swallowed inside
     # `capture_interactions` itself -- it can never affect this response.
     await capture_interactions(storage_backend, tenant_context, verification_request, result)
+    log_evaluation(result, "SYNCHRONOUS")
     # exclude_none: contracts/v0.1 requires several optional fields (e.g. an
     # unmeasured ScoreValue.value) to be absent, not present as null -- see
     # CONTRACTS.md: "null means known absent; omitted means not supplied."

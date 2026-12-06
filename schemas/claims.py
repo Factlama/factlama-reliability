@@ -1,8 +1,11 @@
 """Claim schema models."""
 
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from schemas.judge_routing import JudgeRoutingRecord, JudgeTrigger
 
 
 class ClaimType(str, Enum):
@@ -93,6 +96,27 @@ class ContributingJudgment(BaseModel):
     rationale_code: RationaleCode = Field(..., description="Why this attempt reached its verdict")
 
 
+class ClaimFinding(JudgeRoutingRecord):
+    verdict: ClaimVerdict
+    evidence_ids: list[str]
+    rationale_code: RationaleCode
+
+
+class JudgeStage(JudgeRoutingRecord):
+    status: Literal["NOT_REQUIRED", "UNAVAILABLE", "JUDGED", "FAILED", "UNCERTAIN"]
+    trigger: JudgeTrigger | None = None
+    reason: str | None = None
+    attempt_id: str | None = None
+    send_state: Literal["NOT_SENT", "SENT", "UNKNOWN"] | None = None
+    judgment: ClaimFinding | None = None
+
+
+class ClaimAssessment(JudgeRoutingRecord):
+    deterministic: ClaimFinding
+    usable_evidence: bool
+    judge: JudgeStage
+
+
 class ClaimVerification(BaseModel):
     """Verification result for an individual claim (contracts/v0.1's ClaimResult shape)."""
 
@@ -113,6 +137,7 @@ class ClaimVerification(BaseModel):
     contributing_judgments: list[ContributingJudgment] = Field(
         default_factory=list, description="Judge attempts that produced this verdict"
     )
+    assessment: ClaimAssessment | None = None
     confidence: float = Field(
         default=1.0, ge=0.0, le=1.0, description="Confidence in the verdict (0.0-1.0)"
     )

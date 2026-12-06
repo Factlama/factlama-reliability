@@ -20,7 +20,14 @@ from core.evidence import EvidenceMapper, SimpleEvidenceMapper
 from core.policy import PolicyEngine
 from core.result import VerificationResultBuilder
 from core.routing_profiles import routing_profile_for
-from core.scoring import ScoringEngine, derive_calibration_class, determine_status
+from core.scoring import (
+    CLAIM_DERIVED_SCORES,
+    ScoringEngine,
+    baseline_failures_explain_findings,
+    contributing_attempts,
+    derive_calibration_class,
+    determine_status,
+)
 from judges.port import (
     CancellationToken,
     JudgeError,
@@ -43,12 +50,14 @@ from schemas.claims import (
 )
 from schemas.evidence import Evidence
 from schemas.instruction import Instruction, Priority
+from schemas.judge_routing import JudgeCoverage, JudgeRoutingDecision
 from schemas.policy import Policy, PolicyDecision, PolicyDecisionMode
 from schemas.tools import ToolExecution, ToolStatus
 from schemas.verification import (
     AbstentionReason,
     Attempt,
     AttemptOutcome,
+    BudgetCapabilitySelection,
     OverallVerdict,
     Provenance,
     QualificationStatus,
@@ -326,6 +335,13 @@ class Verifier:
         calibration_class: str | None,
         judge_boundary_violations: list[Violation],
         usage_budget_violation: str | None,
+        *,
+        evaluation_id: str | None = None,
+        judge_routing: JudgeRoutingDecision | None = None,
+        judge_coverage: JudgeCoverage | None = None,
+        budget_capability: BudgetCapabilitySelection | None = None,
+        deterministic_attempts: list[Attempt] | None = None,
+        withhold_measured_scores: bool = False,
     ) -> VerificationResult:
         """Everything after per-claim judge dispatch: deterministic
         instruction/scope/citation/tool checks, scoring, aggregate
@@ -354,6 +370,8 @@ class Verifier:
             interaction_id=request.interaction_id,
         )
         builder.with_trace_id(trace_id).with_span_id(span_id)
+        if evaluation_id is not None:
+            builder.evaluation_id = evaluation_id
 
         policy = request.policy or Policy(id="default")
         routing_profile = routing_profile_for(request.mode)
@@ -371,6 +389,27 @@ class Verifier:
             citation_support_score=citation_support_score,
             tool_correctness_score=tool_correctness_score,
         )
+        if withhold_measured_scores or judge_coverage == "INCOMPLETE":
+            scores = {
+                key: value.model_copy(update={"status": ScoreStatus.UNAVAILABLE, "value": None})
+                if value.status == ScoreStatus.MEASURED
+                else value
+                for key, value in scores.items()
+            }
+        # ADR-026 review follow-up (2026-12-05): with no completed
+        # contributor at all, no evaluator stands behind these claim
+        # verdicts -- every recorded attempt failed, or none was recorded.
+        # A claim-ratio score computed over them is arithmetic without a
+        # calibration class, so it is withheld rather than published in
+        # class NONE. Narrower than the blanket rule above: citation and
+        # tool scores are measured independently of any evaluator and stay.
+        if not contributing_attempts(claim_verifications, attempts, deterministic_attempts):
+            scores = {
+                key: value.model_copy(update={"status": ScoreStatus.UNAVAILABLE, "value": None})
+                if key in CLAIM_DERIVED_SCORES and value.status == ScoreStatus.MEASURED
+                else value
+                for key, value in scores.items()
+            }
 
         violations = (
             self._generate_violations(claim_verifications)
@@ -387,7 +426,41 @@ class Verifier:
             attempts,
             usage_budget_exceeded=usage_budget_violation is not None,
         )
+        if judge_coverage == "INCOMPLETE" and usage_budget_violation is None:
+            status, verdict, abstention_reason, dispute_reason = (
+                ResultStatus.COMPLETED,
+                OverallVerdict.PARTIAL,
+                None,
+                None,
+            )
+        # ADR-026 review follow-up (2026-12-05): `determine_status` reaches
+        # PROVIDER_FAILURE from `attempts`, which a staged result reserves
+        # for judge dispatches -- so a staged evaluation whose baseline
+        # failed for every claim fell through to INSUFFICIENT_EVIDENCE, as
+        # if it had assessed them and found nothing. A completed assessment
+        # that genuinely found insufficient evidence keeps that reason.
+        if (
+            abstention_reason is AbstentionReason.INSUFFICIENT_EVIDENCE
+            and judge_coverage == "NOT_REQUIRED"
+            and baseline_failures_explain_findings(claim_verifications, deterministic_attempts)
+        ):
+            abstention_reason = AbstentionReason.PROVIDER_FAILURE
 
+        # ADR-026 review finding 1: the override above deliberately keeps a
+        # mixed-coverage aggregate at PARTIAL, which the shared contract
+        # requires. Left there alone, a claim the pipeline actually found
+        # CONTRADICTED would reach the caller as `policy_action=PASS`
+        # because some *other* claim's judge stage never finished. The
+        # verdict and coverage stay as published; only the advisory action
+        # takes the failure path, under its own rule ID. A contradiction
+        # superseded by a valid judge judgment is not retained -- these are
+        # the final per-claim findings. Budget exhaustion and commit-time
+        # revocation are abstentions and never reach here.
+        retained_contradiction = (
+            judge_coverage == "INCOMPLETE"
+            and verdict == OverallVerdict.PARTIAL
+            and any(c.verdict == ClaimVerdict.CONTRADICTED for c in claim_verifications)
+        )
         policy_decision_draft = self.policy_engine.evaluate_with_decision(
             verdict=verdict,
             scores=scores,
@@ -396,6 +469,7 @@ class Verifier:
             has_citations=bool(request.citations),
             mode=request.mode,
             application_id=request.application_id,
+            retained_contradiction=retained_contradiction,
         )
         policy_action, policy_violations = (
             policy_decision_draft.action,
@@ -424,9 +498,13 @@ class Verifier:
             mode=request.mode,
             routing_profile_version=routing_profile.version,
             application_context_version=request.application_context_version,
+            judge_routing=judge_routing,
+            judge_coverage=judge_coverage,
+            budget_capability=budget_capability,
             started_at=started_at,
             completed_at=completed_at,
             attempts=attempts,
+            deterministic_attempts=deterministic_attempts or None,
         )
 
         metadata: dict[str, Any] = {

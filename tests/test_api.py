@@ -581,6 +581,19 @@ class TestRequestValidation:
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
 
+    @pytest.mark.parametrize("route", ["verifications", "verification-jobs"])
+    def test_public_payload_cannot_supply_trusted_budget_authorization(
+        self, client: TestClient, route: str
+    ) -> None:
+        body = {**_valid_body(), "evaluation_budget_authorization": {"authorization_id": "test"}}
+        response = client.post(
+            f"/v0.1/{route}",
+            json=body,
+            headers={**_auth(TENANT_ONE_KEY), "Idempotency-Key": "reject-body-budget-grant"},
+        )
+        assert response.status_code == 400
+        assert "evaluation_budget_authorization" in response.json()["error"]["message"]
+
     def test_missing_required_field_is_400(self, client: TestClient) -> None:
         body = _valid_body()
         del body["answer"]

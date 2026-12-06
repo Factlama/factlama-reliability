@@ -53,6 +53,7 @@ from core.interaction_storage import (
     encrypt_snapshot_content,
 )
 from schemas.interaction_snapshot import InteractionSnapshot
+from schemas.judge_routing import JudgeSummary
 from schemas.policy import (
     CaptureMode,
     ExecutionStorageMode,
@@ -60,7 +61,7 @@ from schemas.policy import (
     resolve_effective_execution_storage_mode,
     resolve_effective_interaction_capture_mode,
 )
-from schemas.tenancy import TenantContext
+from schemas.tenancy import JudgeBudgetPrincipal, TenantContext
 from schemas.verification import VerificationRequest, VerificationResult
 from storage.backend import StorageBackend
 from storage.errors import (
@@ -136,6 +137,9 @@ def _outbox_event_to_dict(event: OutboxEvent) -> dict[str, Any]:
         "project_id": event.project_id,
         "application_id": event.application_id,
         "application_context_version": event.application_context_version,
+        "judge_summary": event.judge_summary.model_dump(mode="json")
+        if event.judge_summary is not None
+        else None,
         "interaction_id": event.interaction_id,
         "trace_id": event.trace_id,
         "span_id": event.span_id,
@@ -217,6 +221,12 @@ class PostgresStorageBackend(StorageBackend):
         request: VerificationRequest,
         deadline: datetime,
     ) -> Job:
+        principal = tenant.judge_budget_principal
+        principal_json = principal.model_dump(mode="json") if principal is not None else None
+        if principal_json is not None:
+            canonical_request_hash = _hash_json(
+                {"request_hash": canonical_request_hash, "judge_budget_principal": principal_json}
+            )
         # ADR-020: the real backstop against persisting raw inputs under
         # NO_PERSISTENCE, independent of whatever `api/app.py` already
         # checked -- raised before any insert, not after a partial write,
@@ -348,6 +358,7 @@ class PostgresStorageBackend(StorageBackend):
                     # a `ClaimedJob.tenant` reconstructed later from bare
                     # columns alone.
                     interaction_store_capture_grant=tenant.interaction_store_capture_grant.value,
+                    judge_budget_principal=principal_json,
                 )
             )
             await conn.execute(
@@ -396,6 +407,7 @@ class PostgresStorageBackend(StorageBackend):
                         jobs.c.application_id,
                         jobs.c.deadline,
                         jobs.c.interaction_store_capture_grant,
+                        jobs.c.judge_budget_principal,
                     )
                     .where(due)
                     .order_by(jobs.c.created_at)
@@ -570,6 +582,11 @@ class PostgresStorageBackend(StorageBackend):
                     tenant_id=candidate.tenant_id,
                     project_id=candidate.project_id,
                     application_id=candidate.application_id,
+                    judge_budget_principal=(
+                        JudgeBudgetPrincipal.model_validate(candidate.judge_budget_principal)
+                        if candidate.judge_budget_principal is not None
+                        else None
+                    ),
                     # ADR-024 Phase 3: the real, operator-configured grant
                     # as of submission time, round-tripped through this row
                     # -- see the column's own docstring in
@@ -1728,6 +1745,9 @@ def _dict_to_outbox_event(payload: dict[str, Any]) -> OutboxEvent:
         project_id=payload.get("project_id"),
         application_id=payload.get("application_id"),
         application_context_version=payload.get("application_context_version"),
+        judge_summary=JudgeSummary.model_validate(payload["judge_summary"])
+        if payload.get("judge_summary") is not None
+        else None,
         interaction_id=payload.get("interaction_id"),
         trace_id=payload.get("trace_id"),
         span_id=payload.get("span_id"),

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from pydantic import ValidationError
 
 from schemas.verification import VerificationRequest
 
@@ -103,7 +104,12 @@ def decrypt_request_payload(
             f"execution input for job {job_id!r} failed authenticated decryption "
             "(tampered, wrong key, or bound to a different tenant/job)"
         ) from exc
-    return VerificationRequest.model_validate_json(plaintext)
+    try:
+        return VerificationRequest.model_validate_json(plaintext)
+    except ValidationError:
+        raise ExecutionInputDecryptionFailed(
+            "decrypted execution input does not satisfy the verification request schema"
+        ) from None
 
 
 class ExecutionStorageKeyring:

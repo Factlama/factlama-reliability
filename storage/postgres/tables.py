@@ -40,6 +40,42 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 metadata = MetaData()
 
+judge_evaluation_grants = Table(
+    "judge_evaluation_grants",
+    metadata,
+    Column("evaluation_id", String(128), primary_key=True),
+    Column("grant_json", JSONB, nullable=False),
+)
+
+judge_evaluation_routes = Table(
+    "judge_evaluation_routes",
+    metadata,
+    Column("evaluation_id", String(128), primary_key=True),
+    Column("routing_json", JSONB, nullable=False),
+)
+
+judge_configuration_suspensions = Table(
+    "judge_configuration_suspensions",
+    metadata,
+    Column("tenant_id", String(128), primary_key=True),
+    Column("application_id", String(128), primary_key=True),
+    Column("profile_id", String(128), primary_key=True),
+    Column("configuration_version", String(128), primary_key=True),
+    Column("attempt_id", String(128), nullable=False),
+)
+
+judge_dispatch_attempts = Table(
+    "judge_dispatch_attempts",
+    metadata,
+    Column("attempt_id", String(128), primary_key=True),
+    Column("evaluation_id", String(128), nullable=False),
+    Column("permit_id", String(128), unique=True),
+    Column("state", String(32), nullable=False),
+    Column("attempt_json", JSONB, nullable=False),
+    Index("ix_judge_dispatch_attempts_evaluation", "evaluation_id"),
+    Index("ix_judge_dispatch_attempts_state_attempt", "state", "attempt_id"),
+)
+
 jobs = Table(
     "jobs",
     metadata,
@@ -99,6 +135,7 @@ jobs = Table(
         nullable=False,
         server_default="METADATA_ONLY",
     ),
+    Column("judge_budget_principal", JSONB(none_as_null=True), nullable=True),
     # Supports `claim_due_job`'s `(state, lease_expires_at, available_at)`
     # predicate; without it, every claim attempt is a full table scan once
     # the jobs table is non-trivially sized.

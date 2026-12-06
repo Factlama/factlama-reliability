@@ -8,16 +8,19 @@ Everything else in `api/` depends only on `storage.backend.StorageBackend`
 """
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from api.settings import get_settings
 from core.execution_storage import enforce_retired_keys_are_absent
 from core.interaction_storage import (
     enforce_retired_keys_are_absent as enforce_interaction_store_retired_keys_are_absent,
 )
+from core.logging_config import configure_logging
+from core.selective_verification import SelectiveVerifier
 from storage.postgres.backend import PostgresStorageBackend
 from storage.postgres.engine import (
     StorageConfigurationError,
@@ -31,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_logging()
     settings = get_settings()
     if settings.database_url is None:
         raise StorageConfigurationError(
@@ -72,9 +76,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         default_interaction_store_ttl_seconds=settings.interaction_store_ttl_seconds,
     )
     logger.info("storage backend ready")
+    factory: Callable[[AsyncEngine], SelectiveVerifier] | None = getattr(
+        app.state, "selective_verifier_factory", None
+    )
     try:
+        if factory is not None:
+            app.state.selective_verifier = factory(engine)
         yield
     finally:
+        if factory is not None and hasattr(app.state, "selective_verifier"):
+            del app.state.selective_verifier
         await close_engine(engine)
 
 
