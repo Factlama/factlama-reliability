@@ -26,6 +26,135 @@ from schemas.verification import (
 
 NONE_CALIBRATION_CLASS = "NONE"
 
+CLAIM_DERIVED_SCORES = ("groundedness", "hallucination_risk", "contradiction_risk")
+"""The dimensions `ScoringEngine._claim_ratio_score` derives from claim
+verdicts, so they are only as calibrated as the evaluator that produced
+those verdicts. `citation_support` and `tool_correctness` are measured
+independently of any evaluator (`_structural_score`) and the remaining
+dimensions are always UNAVAILABLE, so neither is affected by an evaluator
+having nothing to attribute."""
+
+
+def contributing_attempts(
+    claim_verifications: list[ClaimVerification],
+    attempts: list[Attempt],
+    deterministic_attempts: list[Attempt] | None = None,
+) -> list[Attempt]:
+    """The completed attempts that supplied the final claim findings.
+
+    ADR-026 review finding 4: a staged result reserves
+    `provenance.attempts` for LLM dispatches (what budget reconciliation
+    counts), so the baseline attempt that actually produced an unjudged
+    claim's finding lives in `provenance.deterministic_attempts`. Both
+    collections are candidates here; which one supplied a given claim is
+    read off that claim's own `contributing_judgments` -- a judgment names
+    its dispatch, and a claim with none still carries the baseline's
+    finding.
+
+    Only `COMPLETED` attempts count, exactly as before: a failed dispatch's
+    calibration class describes the provider that failed, not a judgment
+    that contributed. A baseline attempt superseded by a valid judge
+    judgment stays recorded in provenance for audit but is deliberately
+    absent here -- it no longer supplied the finding.
+
+    With no deterministic collection there is only one list and every
+    completed attempt in it supplied a finding, which is the rule this
+    repo's non-staged producers have always followed -- so those results,
+    and the telemetry derived from them, are unchanged. The per-claim link
+    is consulted only once the two collections coexist and something has
+    to decide between them.
+
+    Shared by scoring and the outbox projection so a result's scores and
+    its event can never disagree about which evaluators produced it.
+    """
+    completed = [attempt for attempt in attempts if attempt.outcome == AttemptOutcome.COMPLETED]
+    if deterministic_attempts is None:
+        return completed
+    judged = {
+        judgment.attempt_id
+        for claim in claim_verifications
+        for judgment in claim.contributing_judgments
+    }
+    baseline_claims = {
+        claim.claim_id for claim in claim_verifications if not claim.contributing_judgments
+    }
+    return [attempt for attempt in completed if attempt.attempt_id in judged] + [
+        attempt
+        for attempt in deterministic_attempts
+        if attempt.claim_id in baseline_claims and attempt.outcome == AttemptOutcome.COMPLETED
+    ]
+
+
+def aggregate_calibration(
+    claim_verifications: list[ClaimVerification],
+    attempts: list[Attempt],
+    deterministic_attempts: list[Attempt] | None = None,
+) -> tuple[str | None, bool]:
+    """The aggregate's calibration class, and whether measured scores must
+    be withheld because its contributors cannot be pooled.
+
+    Two calibration classes behind the final findings cannot share one
+    measured aggregate, whichever stages they came from -- two local
+    evaluators pool just as badly as a local evaluator and an LLM judge. A
+    claim whose finding came from a stage with no recorded attempt has an
+    unknown class, so it withholds too: "unrecorded" must never read as
+    "same class". The canonical contract validator applies this same rule
+    to the published result, so producer and validator cannot drift.
+    """
+    contributors = contributing_attempts(claim_verifications, attempts, deterministic_attempts)
+    # Attribution and the class set come from the same completed
+    # contributors. A recorded attempt that FAILED contributes no class, so
+    # it cannot attribute its claim either -- counting its row as
+    # attribution while excluding it from the class set is what let an
+    # unknown class pass as "not mixed".
+    classes = {attempt.calibration_class for attempt in contributors}
+    attributed = {attempt.claim_id for attempt in contributors}
+    unattributed = {
+        claim.claim_id
+        for claim in claim_verifications
+        if claim.assessment is not None
+        and claim.assessment.judge.status != "JUDGED"
+        and claim.assessment.deterministic.verdict != ClaimVerdict.NOT_APPLICABLE
+    } - attributed
+    withhold = len(classes) > 1 or bool(classes and unattributed)
+    return (next(iter(classes)) if len(classes) == 1 else None), withhold
+
+
+def baseline_failures_explain_findings(
+    claim_verifications: list[ClaimVerification],
+    deterministic_attempts: list[Attempt] | None,
+) -> bool:
+    """Whether a recorded baseline failure accounts for every applicable
+    finding -- each applicable claim has a FAILED baseline attempt and no
+    completed one.
+
+    Such an evaluation did not assess the claims and find nothing; its
+    evaluator never produced a usable answer at all, which is
+    `PROVIDER_FAILURE` rather than `INSUFFICIENT_EVIDENCE`. The staged path
+    needs this explicitly because its baseline failures live in
+    `deterministic_attempts`, which `determine_status` does not inspect --
+    the non-staged path reaches the same reason from its own `attempts`.
+    The canonical contract validator applies the identical condition.
+    """
+    if not deterministic_attempts:
+        return False
+    applicable = [
+        claim for claim in claim_verifications if claim.verdict != ClaimVerdict.NOT_APPLICABLE
+    ]
+    if not applicable:
+        return False
+    failed = {
+        attempt.claim_id
+        for attempt in deterministic_attempts
+        if attempt.outcome == AttemptOutcome.FAILED
+    }
+    completed = {
+        attempt.claim_id
+        for attempt in deterministic_attempts
+        if attempt.outcome == AttemptOutcome.COMPLETED
+    }
+    return all(claim.claim_id in failed and claim.claim_id not in completed for claim in applicable)
+
 
 def derive_calibration_class(
     evaluator_id: str,

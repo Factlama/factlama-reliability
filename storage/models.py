@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
+from schemas.judge_routing import JudgeSummary
 from schemas.tenancy import TenantContext
 from schemas.verification import ScoreValue, Usage, VerificationRequest
 
@@ -207,6 +208,7 @@ class OutboxEvent:
     usage_summary: Usage
     project_id: str | None = None
     application_id: str | None = None
+    application_context_version: str | None = None
     interaction_id: str | None = None
     trace_id: str | None = None
     span_id: str | None = None
@@ -215,6 +217,7 @@ class OutboxEvent:
     # claim projection" -- which consumers must render as *unavailable*,
     # never as zero findings.
     claim_summary: ClaimSummary | None = None
+    judge_summary: JudgeSummary | None = None
 
 
 __all__ = [

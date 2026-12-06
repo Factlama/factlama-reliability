@@ -29,7 +29,8 @@ from api.settings import Settings, get_settings
 from core.verifier import Verifier
 from judges.providers import MockModelProvider
 from schemas.tenancy import TenantContext
-from schemas.verification import VerificationResult
+from schemas.verification import VerificationRequest, VerificationResult
+from tests.test_api import FakeStorageBackend
 from worker.outbox import build_outbox_event
 from worker.outbox_http_delivery import event_to_reliability_event_json
 
@@ -171,6 +172,23 @@ class TestReliabilityEventOutputValidates:
             if claim.text:
                 assert claim.text not in serialized
 
+    def test_scoped_live_result_with_context_revision_validates_as_event(self) -> None:
+        request = VerificationRequest(
+            request_id="adr026-context-probe",
+            project_id="project-a",
+            application_id="app-a",
+            question="What does the evidence say?",
+            answer="The answer is supported.",
+            application_context_version="ctx-2026.11",
+        )
+        result = Verifier().verify(request, tenant_id="tenant-a")
+        body = event_to_reliability_event_json(build_outbox_event(result))
+
+        _assert_valid(_reliability_event_validator(), body)
+        assert body["project_id"] == "project-a"
+        assert body["application_id"] == "app-a"
+        assert body["application_context_version"] == "ctx-2026.11"
+
 
 class TestLiveApiResponseValidates:
     """The actual HTTP response body, not a model constructed in-process --
@@ -189,6 +207,7 @@ class TestLiveApiResponseValidates:
         app.dependency_overrides[get_verifier] = lambda: Verifier(
             model_provider=MockModelProvider()
         )
+        app.state.storage_backend = FakeStorageBackend()
         try:
             yield TestClient(app)
         finally:

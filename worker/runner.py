@@ -12,14 +12,22 @@ import asyncio
 import contextlib
 import logging
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from core import provider_identity
 from core.budgets import check_request_budget
 from core.compliance import is_provider_compliant
+from core.evaluation_logging import log_evaluation
 from core.governance import apply_capture_mode, governed_request_payload
 from core.routing_profiles import routing_profile_for
+from core.selective_verification import (
+    EvaluationExecution,
+    SelectiveVerifier,
+    explicit_judge_controls,
+    local_selective_verifier,
+)
 from core.verifier import Verifier
 from judges.port import JudgeErrorCode
 from schemas.claims import ClaimVerification
@@ -66,6 +74,8 @@ async def process_claimed_job(
     verifier: Verifier,
     settings: WorkerSettings,
     registry: RevocationRegistry,
+    *,
+    selective: SelectiveVerifier | None = None,
 ) -> None:
     """Run one claimed job to a terminal outcome and commit it.
 
@@ -79,8 +89,15 @@ async def process_claimed_job(
     request = claimed.request
     fencing_token = claimed.fencing_token
     started_at = datetime.now(timezone.utc)
-    trace_id = request.trace_id or f"trace_{claimed.job_id}"
-    span_id = request.span_id or f"span_{claimed.job_id}"
+    # Deterministic for this durable job across retries, with standard
+    # widths for Observability's correlation columns.
+    trace_id = (
+        request.trace_id or uuid.uuid5(uuid.NAMESPACE_URL, f"factlama:{claimed.job_id}:trace").hex
+    )
+    span_id = (
+        request.span_id
+        or uuid.uuid5(uuid.NAMESPACE_URL, f"factlama:{claimed.job_id}:span").hex[:16]
+    )
 
     try:
         if await backend.is_cancellation_requested(claimed.job_id):
@@ -90,6 +107,67 @@ async def process_claimed_job(
                 "CANCELLED",
                 "cancelled before dispatch",
                 governed_request_json=_governed_request_json(request),
+            )
+            return
+
+        if selective is None and explicit_judge_controls(request):
+            selective = local_selective_verifier()
+        if selective is not None:
+            # EXECUTION_PLAN.md's G5 gate and ADR-014 apply to this path
+            # exactly as they do to the local path below -- the baseline
+            # evaluator still runs here, and a request-supplied judge
+            # control must not be able to skip its revocation check. The
+            # identity gated is the selective verifier's *own*
+            # deterministic provider, which is what this path dispatches
+            # through; `verifier` is not used for the baseline here.
+            baseline = selective.deterministic
+            baseline_identity = provider_identity.registry_identity(baseline.model_provider)
+            if await registry.is_revoked(*baseline_identity):
+                logger.warning(
+                    "Job %s abstained before dispatch: baseline provider '%s' is revoked",
+                    claimed.job_id,
+                    baseline.model_provider.name,
+                )
+                result = baseline.abstained_result(
+                    claimed.tenant.tenant_id,
+                    started_at,
+                    request,
+                    reason=AbstentionReason.REVOKED,
+                    error_label=JudgeErrorCode.REVOKED.value,
+                    claim_count=len(
+                        list(request.claims)
+                        if request.claims
+                        else baseline.claim_extractor.extract(request.answer)
+                    ),
+                    trace_id=trace_id,
+                    span_id=span_id,
+                )
+            else:
+                result = await selective.verify(
+                    request,
+                    claimed.tenant,
+                    execution=EvaluationExecution(
+                        job_id=claimed.job_id,
+                        fencing_token=fencing_token,
+                        deadline=claimed.deadline,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                    ),
+                )
+            await _commit(
+                backend,
+                registry,
+                baseline,
+                claimed.job_id,
+                fencing_token,
+                result,
+                tenant=claimed.tenant,
+                tenant_id=claimed.tenant.tenant_id,
+                started_at=started_at,
+                request=request,
+                claim_count=len(result.claims),
+                trace_id=trace_id,
+                span_id=span_id,
             )
             return
 
@@ -449,7 +527,11 @@ async def _commit(
     pre-dispatch gate with nothing real yet to preserve).
     `process_claimed_job`'s own pre-dispatch check is what avoids the
     wasted dispatch in the common case; this recheck is what closes the
-    race that check alone cannot.
+    race that check alone cannot. `verifier` must therefore be the
+    evaluator that actually produced `result`: the selective path passes
+    its own baseline `Verifier` (`SelectiveVerifier.deterministic`), since
+    gating on an evaluator this result never ran through would check the
+    wrong identity.
 
     Second, applying `request.policy`'s `CaptureMode` (`core.governance`,
     ADR-008) to a *separate* copy (`governed_result`) used only for the
@@ -500,6 +582,7 @@ async def _commit(
             event,
             governed_request_json=governed_request_payload(request, capture_mode),
         )
+        log_evaluation(governed_result, "DURABLE_WORKER")
         await capture_interactions(
             backend,
             tenant,
@@ -589,19 +672,49 @@ async def run_poll_loop(
     settings: WorkerSettings,
     stop_event: asyncio.Event,
     registry: RevocationRegistry,
+    *,
+    selective: SelectiveVerifier | None = None,
 ) -> None:
     """The worker's main loop: claim a due job, process it to a terminal
     outcome, repeat; sleep `poll_interval_seconds` whenever nothing is due.
     Runs until `stop_event` is set."""
     lease_duration = timedelta(seconds=settings.lease_duration_seconds)
+    recovery = (
+        asyncio.create_task(
+            _run_dispatch_recovery(selective, settings.poll_interval_seconds, stop_event)
+        )
+        if selective is not None
+        else None
+    )
+    try:
+        while not stop_event.is_set():
+            claimed = await backend.claim_due_job(settings.worker_id, lease_duration)
+            if claimed is None:
+                await _sleep_or_stop(settings.poll_interval_seconds, stop_event)
+                continue
+            await process_claimed_job(
+                claimed, backend, verifier, settings, registry, selective=selective
+            )
+    finally:
+        if recovery is not None:
+            recovery.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await recovery
+
+
+async def _run_dispatch_recovery(
+    selective: SelectiveVerifier, poll_interval_seconds: float, stop_event: asyncio.Event
+) -> None:
+    cursor = ""
     while not stop_event.is_set():
-        claimed = await backend.claim_due_job(settings.worker_id, lease_duration)
-        if claimed is None:
-            await _sleep_or_stop(settings.poll_interval_seconds, stop_event)
-            continue
-        await process_claimed_job(claimed, backend, verifier, settings, registry)
+        try:
+            cursor = await selective.recover_dispatches(after=cursor) or ""
+        except Exception:
+            # Retry the same durable page on the next pass. Polling jobs is independent.
+            logger.warning("Judge dispatch recovery page interrupted")
+        await _sleep_or_stop(poll_interval_seconds, stop_event)
 
 
 async def _sleep_or_stop(seconds: float, stop_event: asyncio.Event) -> None:
-    with contextlib.suppress(TimeoutError):
+    with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(stop_event.wait(), timeout=seconds)

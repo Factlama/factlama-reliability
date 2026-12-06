@@ -17,15 +17,18 @@ import asyncio
 import contextlib
 import logging
 import signal
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 import httpx
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from core.execution_storage import enforce_retired_keys_are_absent
 from core.interaction_storage import (
     enforce_retired_keys_are_absent as enforce_interaction_store_retired_keys_are_absent,
 )
+from core.logging_config import configure_logging
+from core.selective_verification import SelectiveVerifier
 from core.verifier import Verifier
 from storage.postgres.backend import PostgresStorageBackend
 from storage.postgres.engine import check_ready, close_engine, create_storage_engine
@@ -72,7 +75,10 @@ def _install_shutdown_handlers(stop_event: asyncio.Event) -> None:
             loop.add_signal_handler(sig, stop_event.set)
 
 
-async def run() -> None:
+async def run(
+    *, selective_factory: Callable[[AsyncEngine], SelectiveVerifier] | None = None
+) -> None:
+    configure_logging()
     settings = WorkerSettings()
     # ADR-020 section 5's mandatory restore procedure: refuse to start
     # (never mind claim a job) against a restored database before any
@@ -104,15 +110,19 @@ async def run() -> None:
     )
     registry = PostgresRevocationRegistry(engine)
     verifier = Verifier()
-
     stop_event = asyncio.Event()
     _install_shutdown_handlers(stop_event)
 
     logger.info("worker %s starting", settings.worker_id)
     try:
+        selective = selective_factory(engine) if selective_factory is not None else None
         async with _outbox_deliver(settings) as deliver:
             await asyncio.gather(
-                run_poll_loop(backend, verifier, settings, stop_event, registry),
+                run_poll_loop(
+                    backend, verifier, settings, stop_event, registry, selective=selective
+                )
+                if selective is not None
+                else run_poll_loop(backend, verifier, settings, stop_event, registry),
                 run_outbox_delivery_loop(backend, settings, stop_event, deliver=deliver),
             )
     finally:

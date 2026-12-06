@@ -10,9 +10,21 @@ below (`authorizes()`) has something concrete to test against today, ahead
 of a live API existing to call it from.
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from schemas.policy import CaptureMode, ExecutionStorageMode
+
+
+class JudgeBudgetPrincipal(BaseModel):
+    """Opaque, application-issued identity attached to authenticated credentials."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    kind: Literal["USER", "SERVICE"]
+    principal_ref: str = Field(
+        min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    )
 
 
 class TenantContext(BaseModel):
@@ -30,6 +42,7 @@ class TenantContext(BaseModel):
     application_id: str | None = Field(
         None, description="Authorized application scope, if narrowed"
     )
+    judge_budget_principal: JudgeBudgetPrincipal | None = None
     execution_storage_grant: ExecutionStorageMode = Field(
         default=ExecutionStorageMode.NO_PERSISTENCE,
         description=(
@@ -72,6 +85,16 @@ class TenantContext(BaseModel):
             "previously issued reference."
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_judge_budget_scope(self) -> "TenantContext":
+        if self.judge_budget_principal is not None and (
+            not self.project_id or not self.application_id
+        ):
+            raise ValueError(
+                "judge budget principal requires an exact project and application scope"
+            )
+        return self
 
     def authorizes(self, project_id: str, application_id: str) -> bool:
         """Whether a request's project_id/application_id fall within what this

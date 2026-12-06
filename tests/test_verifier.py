@@ -53,6 +53,24 @@ class TestVerifier:
         assert verifier is not None
         assert verifier.model_provider is not None
 
+    def test_application_context_version_is_preserved_in_provenance(self) -> None:
+        result = Verifier().verify(
+            _request(application_context_version="ctx-2026.11"), tenant_id="tenant_test"
+        )
+        assert result.provenance.application_context_version == "ctx-2026.11"
+
+    def test_generated_correlation_ids_use_standard_widths(self) -> None:
+        result = Verifier().verify(_request(), tenant_id="tenant_test")
+        assert result.trace_id is not None and len(result.trace_id) == 32
+        assert result.span_id is not None and len(result.span_id) == 16
+        assert all(char in "0123456789abcdef" for char in result.trace_id)
+        assert all(char in "0123456789abcdef" for char in result.span_id)
+
+    @pytest.mark.parametrize("value", [None, "", " leading", "ctx/rev", "x" * 129])
+    def test_application_context_version_rejects_invalid_values(self, value: str) -> None:
+        with pytest.raises(ValidationError):
+            _request(application_context_version=value)
+
     def test_verifier_with_custom_provider(self) -> None:
         """Test verifier with custom provider."""
         provider = MockModelProvider()

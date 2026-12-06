@@ -16,6 +16,8 @@ retrying and keep logging, which is the right failure mode for a
 producer/consumer contract bug -- it needs a human, not a silent drop.
 """
 
+import hashlib
+import re
 from typing import Any
 
 import httpx
@@ -26,6 +28,31 @@ from worker.settings import WorkerSettings
 
 RELIABILITY_EVENT_SCHEMA_VERSION = "0.1"
 INGRESS_PATH = "/internal/v0.1/reliability-events"
+
+
+def _normalize_legacy_generated_id(value: str | None, prefix: str, width: int) -> str | None:
+    """Map pre-rollout generated IDs to standard-width correlation IDs.
+
+    Synchronous historical IDs have a prefixed hex suffix, which is kept.
+    Historical async IDs include the job ID; hash those deterministically
+    so retries of an already-queued event retain the same correlation key.
+    """
+    if value is None:
+        return value
+    if prefix == "trace_":
+        legacy_hex = re.fullmatch(r"trace_([0-9a-fA-F]{32})", value)
+        legacy_job = re.fullmatch(r"trace_job_[0-9a-f]{32}", value)
+    elif prefix == "span_":
+        legacy_hex = re.fullmatch(r"span_([0-9a-fA-F]{16})", value)
+        legacy_job = re.fullmatch(r"span_job_[0-9a-f]{32}", value)
+    else:
+        return value
+
+    if legacy_hex is not None:
+        return legacy_hex.group(1).lower()
+    if legacy_job is not None:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()[:width]
+    return value
 
 
 class HttpOutboxDeliveryError(RuntimeError):
@@ -66,9 +93,10 @@ def event_to_reliability_event_json(event: OutboxEvent) -> dict[str, Any]:
         "usage_summary": event.usage_summary.model_dump(mode="json", exclude_none=True),
         "project_id": event.project_id,
         "application_id": event.application_id,
+        "application_context_version": event.application_context_version,
         "interaction_id": event.interaction_id,
-        "trace_id": event.trace_id,
-        "span_id": event.span_id,
+        "trace_id": _normalize_legacy_generated_id(event.trace_id, "trace_", 32),
+        "span_id": _normalize_legacy_generated_id(event.span_id, "span_", 16),
         "calibration_classes": list(event.calibration_classes),
         # ADR-022: omitted entirely when this event carries no projection
         # (the `is not None` filter below) -- an omitted key is exactly
@@ -77,6 +105,9 @@ def event_to_reliability_event_json(event: OutboxEvent) -> dict[str, Any]:
         "claim_summary": (
             event.claim_summary.to_wire_json() if event.claim_summary is not None else None
         ),
+        "judge_summary": event.judge_summary.model_dump(mode="json")
+        if event.judge_summary is not None
+        else None,
     }
     return {k: v for k, v in payload.items() if v is not None}
 

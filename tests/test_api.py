@@ -544,6 +544,33 @@ class TestCrossTenantIsolation:
 
 
 class TestRequestValidation:
+    def test_explicit_null_application_context_version_is_rejected(
+        self, client: TestClient
+    ) -> None:
+        body = _valid_body()
+        body["application_context_version"] = None
+        response = client.post("/v0.1/verifications", json=body, headers=_auth(TENANT_ONE_KEY))
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("project_id", ""),
+            ("project_id", "p" * 129),
+            ("application_id", ""),
+            ("application_id", "a" * 129),
+        ],
+    )
+    def test_scope_ids_outside_canonical_bounds_are_rejected(
+        self, client: TestClient, field: str, value: str
+    ) -> None:
+        body = _valid_body()
+        body[field] = value
+        response = client.post("/v0.1/verifications", json=body, headers=_auth(TENANT_ONE_KEY))
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+
     def test_client_supplied_tenant_id_is_rejected(self, client: TestClient) -> None:
         """A forged tenant field must fail safely against the real API
         boundary, not merely be ignored (VerificationRequest's own
@@ -553,6 +580,19 @@ class TestRequestValidation:
         response = client.post("/v0.1/verifications", json=body, headers=_auth(TENANT_ONE_KEY))
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+
+    @pytest.mark.parametrize("route", ["verifications", "verification-jobs"])
+    def test_public_payload_cannot_supply_trusted_budget_authorization(
+        self, client: TestClient, route: str
+    ) -> None:
+        body = {**_valid_body(), "evaluation_budget_authorization": {"authorization_id": "test"}}
+        response = client.post(
+            f"/v0.1/{route}",
+            json=body,
+            headers={**_auth(TENANT_ONE_KEY), "Idempotency-Key": "reject-body-budget-grant"},
+        )
+        assert response.status_code == 400
+        assert "evaluation_budget_authorization" in response.json()["error"]["message"]
 
     def test_missing_required_field_is_400(self, client: TestClient) -> None:
         body = _valid_body()
@@ -884,6 +924,28 @@ class TestCreateVerificationJob:
         assert body["state"] == "QUEUED"
         assert "job_id" in body
         assert "evaluation_id" not in body
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("project_id", ""),
+            ("project_id", "p" * 129),
+            ("application_id", ""),
+            ("application_id", "a" * 129),
+        ],
+    )
+    def test_scope_ids_outside_canonical_bounds_are_rejected(
+        self, client: TestClient, field: str, value: str
+    ) -> None:
+        body = _valid_async_body()
+        body[field] = value
+        response = client.post(
+            "/v0.1/verification-jobs",
+            json=body,
+            headers=_idempotency_headers(TENANT_ONE_KEY),
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
 
     def test_missing_idempotency_key_is_400(self, client: TestClient) -> None:
         response = client.post(

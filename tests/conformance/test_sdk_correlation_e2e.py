@@ -49,6 +49,9 @@ from storage.postgres.registry import PostgresRevocationRegistry
 from tests.conformance.conftest import (
     TEST_EXECUTION_STORAGE_KEY,
     TEST_EXECUTION_STORAGE_KEY_ID,
+    default_deadline,
+    make_request,
+    make_tenant,
 )
 from tests.conformance.test_worker_runner import _fast_settings, _ScriptedProvider, _supported
 from worker.outbox_http_delivery import build_http_deliver
@@ -165,6 +168,17 @@ def observability_service(observability_database_url: str) -> Iterator[str]:
     env = {
         **os.environ,
         "FACTLAMA_DATABASE_URL": observability_database_url,
+        # Current Collector bootstrap requires its independent authority
+        # reader and retirement-key configuration even when the test only
+        # exercises ReliabilityEvent ingress. Reuse the test Postgres for
+        # the read-only authority connection; no log-lifecycle operation is
+        # performed in this scenario.
+        "FACTLAMA_LOG_AUTHORITY_DATABASE_URL": observability_database_url,
+        "FACTLAMA_LOG_RETIREMENT_KEYS": json.dumps(
+            {"test-key": base64.b64encode(b"r" * 32).decode()}
+        ),
+        "FACTLAMA_LOG_RETIREMENT_ACTIVE_KEY_ID": "test-key",
+        "FACTLAMA_LOG_BATCH_DIGEST_SECRET": base64.b64encode(b"d" * 32).decode(),
         "FACTLAMA_RELIABILITY_WORKLOAD_TOKEN": WORKLOAD_TOKEN,
         "FACTLAMA_TENANT_CREDENTIALS": _observability_tenant_credentials(),
     }
@@ -413,3 +427,56 @@ async def test_sdk_submission_correlates_with_its_exported_span(
 
     serialized = json.dumps(trace)
     assert "Paris is the capital of France" not in serialized
+
+
+async def test_generated_ids_and_context_revision_reach_scoped_collector_read(
+    backend: PostgresStorageBackend,
+    registry: PostgresRevocationRegistry,
+    observability_service: str,
+    observability_query_service: str,
+) -> None:
+    """Missing caller IDs must still traverse verifier, outbox, Collector,
+    PostgreSQL correlation links, and the scoped evaluation read route."""
+    request = make_request(
+        request_id="g7-generated-correlation-ids",
+        project_id=PROJECT_ID,
+        application_id=APPLICATION_ID,
+    ).model_copy(update={"application_context_version": "ctx-2026.11"})
+    assert request.trace_id is None and request.span_id is None
+    tenant = make_tenant(tenant_id=TENANT_ID, project_id=PROJECT_ID, application_id=APPLICATION_ID)
+    await backend.submit_or_get_job(
+        tenant,
+        "verification-jobs",
+        "g7-generated-correlation-ids",
+        "generated-correlation-request-hash",
+        request,
+        default_deadline(),
+    )
+    claimed = await backend.claim_due_job("g7-generated-correlation-worker", timedelta(minutes=5))
+    assert claimed is not None
+    await process_claimed_job(claimed, backend, Verifier(), _fast_settings(), registry)
+
+    outbox = await backend.claim_outbox_batch(
+        "g7-generated-correlation-delivery", timedelta(minutes=5), limit=10
+    )
+    assert len(outbox) == 1
+    event = outbox[0]
+    assert event.trace_id is not None and len(event.trace_id) == 32
+    assert event.span_id is not None and len(event.span_id) == 16
+    assert event.application_context_version == "ctx-2026.11"
+    async with httpx.AsyncClient(base_url=observability_service, timeout=10.0) as client:
+        assert await build_http_deliver(client, _worker_settings())(event) is True
+    await backend.ack_outbox(event.event_id, "g7-generated-correlation-delivery")
+
+    async with httpx.AsyncClient(base_url=observability_query_service, timeout=10.0) as client:
+        response = await client.get(
+            f"/v0.1/ai/evaluations/{event.evaluation_id}",
+            headers={"Authorization": f"Bearer {API_KEY}"},
+        )
+    assert response.status_code == 200
+    projected = response.json()
+    assert projected["project_id"] == PROJECT_ID
+    assert projected["application_id"] == APPLICATION_ID
+    assert projected["trace_id"] == event.trace_id
+    assert projected["span_id"] == event.span_id
+    assert projected["application_context_version"] == "ctx-2026.11"
