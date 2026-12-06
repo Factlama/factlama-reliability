@@ -8,7 +8,7 @@ from core.verifier import Verifier
 from judges.port import JudgeProvider, JudgeRequest, JudgeResult
 from judges.providers import MockModelProvider, RuleBasedProvider
 from schemas.citation import Citation
-from schemas.claims import ClaimVerdict
+from schemas.claims import ClaimVerdict, RationaleCode
 from schemas.evidence import Evidence
 from schemas.instruction import Instruction, InstructionType, Priority
 from schemas.policy import (
@@ -42,6 +42,83 @@ def _request(**overrides) -> VerificationRequest:
     }
     kwargs.update(overrides)
     return VerificationRequest(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("answer", "source"),
+    [
+        (
+            "You can ask us to erase your account information whenever you want.",
+            "Customers may request deletion of their account data at any time.",
+        ),
+        (
+            "You can ask us to erase your account information whenever you want.",
+            "# Data Privacy Policy\n\n"
+            "Customers may request deletion of their account data at any time. "
+            "Order records subject to legal retention are exempt from deletion requests.\n",
+        ),
+        (
+            "Customers may request the deletion of their browsing history at any time.",
+            "You can ask us to delete your browsing history whenever you like.",
+        ),
+    ],
+)
+def test_rule_based_supports_equivalent_deletion_requests(answer: str, source: str) -> None:
+    result = verify(
+        answer=answer,
+        evidence=[
+            Evidence(evidence_id="unrelated", content="Orders ship on business days."),
+            Evidence(evidence_id="support", content=source),
+        ],
+    )
+
+    assert result.verdict == OverallVerdict.PASS
+    assert len(result.claims) == 1
+    assert result.claims[0].verdict == ClaimVerdict.SUPPORTED
+    assert result.claims[0].rationale_code == RationaleCode.PARAPHRASED_SUPPORT
+    assert result.claims[0].evidence_ids == ["support"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "Customers may request a copy of their account data at any time.",
+        "Customers may request deletion of their billing data at any time.",
+        "Employees may request deletion of their account data at any time.",
+        "Customers may request deletion of their account data after verification.",
+        "Customers may not request deletion of their account data at any time.",
+        "Customers may request deletion of their account data at any time?",
+        "Orders ship on business days.",
+    ],
+)
+def test_rule_based_deletion_paraphrase_preserves_unsupported(source: str) -> None:
+    result = verify(
+        answer="You can ask us to erase your account information whenever you want.",
+        evidence=[Evidence(evidence_id="e1", content=source)],
+    )
+
+    assert result.claims[0].verdict == ClaimVerdict.UNSUPPORTED
+    assert result.claims[0].rationale_code == RationaleCode.NO_SUPPORT
+    assert result.claims[0].evidence_ids == []
+
+
+def test_rule_based_deletion_paraphrase_does_not_override_conflicting_evidence() -> None:
+    result = verify(
+        answer="You can ask us to erase your account information whenever you want.",
+        evidence=[
+            Evidence(
+                evidence_id="support",
+                content="Customers may request deletion of their account data at any time.",
+            ),
+            Evidence(
+                evidence_id="denial",
+                content="Customers may not request deletion of their account data at any time.",
+            ),
+        ],
+    )
+
+    assert result.verdict != OverallVerdict.PASS
+    assert result.claims[0].verdict != ClaimVerdict.SUPPORTED
 
 
 class TestVerifier:

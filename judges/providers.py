@@ -142,6 +142,8 @@ class RuleBasedProvider(JudgeProvider):
         """
         self.support_threshold = support_threshold
         self.contradiction_threshold = contradiction_threshold
+        # Keep attempts made with the new evidence rules in a distinct calibration class.
+        self.evidence_rules_version = "2"
 
     @property
     def name(self) -> str:
