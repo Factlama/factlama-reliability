@@ -253,6 +253,49 @@ class EnhancedClaimExtractor(ClaimExtractor):
             r"^(Thank you|Thanks|Hello|Hi|Hey)",
         ]
 
+        # Issue #7: a refusal that opens "I'm sorry," produced a claim whose
+        # whole text was an apostrophe-form `I'm sorry,` -- 10 characters, so `min_claim_length`
+        # did not drop it -- which was then evaluated against the evidence,
+        # found UNSUPPORTED, and counted in the claim-derived scores. An
+        # honest refusal therefore reported hallucination_risk 1.0.
+        #
+        # Matched with `fullmatch`, unlike `non_factual_patterns` above, so
+        # only a *standalone* fragment is dropped. A prefix match would also
+        # discard "I'm sorry to report the price increased to $20", losing a
+        # real price assertion; keeping a sentence that may carry content is
+        # the safe direction to err in.
+        # Apologies are only one family. A reply can open with an
+        # acknowledgement, break mid-sentence into a hedge, or close with a
+        # pleasantry, and each of those lands as its own clause. All are
+        # conversation about the exchange, and none asserts anything a
+        # document could confirm.
+        self.conversational_fragments = [
+            # apology
+            r"(i'm|i am|i[\u2019]m) (very |terribly |really )?sorry",
+            r"sorry(,? but)?",
+            r"sorry about (that|this)",
+            r"(i|we) apologi[sz]e( for (that|this|the confusion))?",
+            r"(my )?apologies",
+            r"unfortunately",
+            r"(i'm|i am|i[\u2019]m) afraid",
+            # acknowledgement of what the user said
+            r"(you|you're|you are|that's|that is|thats) ((absolutely|quite|completely) )?"
+            r"(right|correct)",
+            r"(that's|that is|thats) (a )?(good|great|fair) (question|point)",
+            r"(good|great|fair) (question|point)",
+            r"(i )?(see|understand)",
+            r"(got it|noted|understood|fair enough)",
+            # assent and courtesy openers
+            r"(sure|certainly|absolutely|of course|no problem|okay|ok|alright|well|right)",
+            r"(thanks|thank you)( for (asking|that|the question))?",
+            # closers
+            r"hope (that|this) helps",
+            r"hope it helps",
+            r"let me know if (you need|there's) ?(anything|any)? ?(more|else|further)?",
+            r"(glad|happy) to help",
+            r"(is there )?anything else( i can help with)?",
+        ]
+
         # Conjunctions that often separate independent claims
         self.claim_conjunctions = [
             r"\band\b",
@@ -420,10 +463,27 @@ class EnhancedClaimExtractor(ClaimExtractor):
 
     def _is_non_factual(self, sentence: str) -> bool:
         """Check if a sentence/clause is likely non-factual."""
+        if self._is_conversational_fragment(sentence):
+            return True
         for pattern in self.non_factual_patterns:
             if re.search(pattern, sentence, re.IGNORECASE):
                 return True
         return False
+
+    def _is_conversational_fragment(self, sentence: str) -> bool:
+        """Whether `sentence` is nothing but a conversational fragment.
+
+        An apology or courtesy opener asserts nothing a document could
+        confirm or contradict, so it is not a claim. The whole fragment has
+        to match: a clause that merely *starts* with an apology may still
+        carry an assertion, and dropping that would hide real content from
+        evaluation (issue #7).
+        """
+        stripped = " ".join(sentence.split()).strip(" ,.;:!-\u2014\u2013")
+        return any(
+            re.fullmatch(pattern, stripped, re.IGNORECASE)
+            for pattern in self.conversational_fragments
+        )
 
     def _classify_claim_type(self, sentence: str) -> ClaimType:
         """Classify the type of a claim."""
