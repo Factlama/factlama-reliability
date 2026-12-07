@@ -9,6 +9,10 @@ from schemas.claims import Claim, ClaimVerdict, RationaleCode
 from schemas.evidence import Evidence
 from schemas.tenancy import TenantContext
 
+# The same boundary, retaining the separator so a repaired split can be
+# rejoined with the whitespace it actually had rather than a space.
+_PASSAGE_BOUNDARY_CAPTURING = re.compile(r"((?<=[.!?])\s+|\n[^\S\n]*\n)")
+
 # Issue #6: word overlap compared raw whitespace-separated tokens, so Markdown
 # emphasis, a trailing comma, or an appended source marker made `cushion` and
 # `cushion**`, or `$174.98,` and `**$174.98**【1†L13-L14】.`, different words. A
@@ -124,6 +128,185 @@ def _asserted_numbers(text: str) -> set[str]:
     return set(re.findall(r"\d+(?:\.\d+)?", _CITATION_MARKER.sub(" ", _fold(text))))
 
 
+# Negation words are deliberately absent from `_FUNCTION_WORDS`: dropping them
+# as noise would silently disable the polarity check below.
+_NEGATION_WORDS = frozenset({"not", "no", "never", "neither", "nobody", "nothing", "none"})
+# Overlap ties are exact-equality comparisons on ratios of small integers, so
+# the tolerance only absorbs float representation, never a real difference.
+_ALIGNMENT_EPSILON = 1e-9
+# One passage can assert and deny in the same breath -- "X covers A but does
+# not cover B" -- and the sentence splitter needs sentence punctuation or a
+# blank line, so a bare line break leaves two assertions in one passage. Negation
+# scopes to the clause that matches, not to everything punctuation happened to
+# group with it: a true claim was CONTRADICTED by a "not" belonging to the
+# other half. Plain "and"/"or" are deliberately not boundaries -- they join the
+# parts of one assertion ("manufacturing defects and hardware failure").
+# A coordination carrying its own negation joins two predications rather than
+# the parts of one: "covers accidental damage and does not cover cosmetic wear"
+# affirms the first half, and reading polarity off the whole sentence
+# contradicted a claim the evidence states outright. Bare "and"/"or" stay
+# joined ("manufacturing defects and hardware failure"); only a negated right
+# arm splits.
+_NEGATED_COORDINATION = r"\s+(?:and|or)\s+(?=(?:\w+\s+)?(?:not|never|no)\b)"
+_POLARITY_SCOPE = re.compile(
+    r"\n|;|\s+(?:but|however|whereas|although|though|while)\s+" + f"|{_NEGATED_COORDINATION}",
+    re.IGNORECASE,
+)
+# An exception qualifies the assertion it attaches to rather than standing as a
+# separate one, so it is not a scope boundary: splitting "covers accidental
+# damage except for water damage" left "covers accidental damage" reading as
+# unconditional coverage and supported a claim about water damage at 0.800.
+# Treating the marker as a negation instead would invert the half it does not
+# govern, so a scope carrying one supplies no decisive polarity at all.
+_EXCEPTION_MARKER = re.compile(
+    r"\b(?:except|excepting|excluding|other than|apart from|aside from|save for)\b",
+    re.IGNORECASE,
+)
+# The sentence splitter breaks on any period followed by whitespace, so
+# "Owl Supply Co. provides a 24-month limited warranty" becomes two fragments
+# and a claim naming the company loses its own subject from the clause that
+# would support it. Harmless while a passage only had to be searched for a
+# negation word; not harmless once the clause has to cover the claim.
+_ABBREVIATIONS = frozenset(
+    {
+        "co",
+        "inc",
+        "ltd",
+        "llc",
+        "corp",
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "prof",
+        "st",
+        "jr",
+        "sr",
+        "vs",
+        "etc",
+        "no",
+        "fig",
+        "approx",
+    }
+)
+_TRAILING_WORD = re.compile(r"([A-Za-z.]+)\.[^\S\n]*$")
+
+
+def _ends_with_abbreviation(text: str) -> bool:
+    """Whether `text` ends in an abbreviation's period rather than a sentence's."""
+    match = _TRAILING_WORD.search(text)
+    if match is None:
+        return False
+    word = match.group(1).lower().strip(".")
+    return word in _ABBREVIATIONS or len(word) == 1
+
+
+def _continues_sentence(fragment: str) -> bool:
+    """Whether `fragment` reads as the rest of a sentence, not a new one.
+
+    An abbreviation's period and a sentence's period look identical, so the
+    repair needs a second signal: "Owl Supply Co. provides a warranty"
+    continues in lower case, while "...by Owl Supply Co. Return requests are
+    not accepted." starts a new assertion in upper case. Rejoining the latter
+    put a denial and an unrelated assertion in one scope and contradicted a
+    true claim -- the very boundary the scope split exists to draw.
+    """
+    stripped = fragment.lstrip()
+    if not stripped:
+        return False
+    first = stripped[0]
+    return first.islower() or first.isdigit()
+
+
+def _polarity_scopes(evidence_text: str) -> list[str]:
+    """The clause-sized units polarity is read from, with abbreviation splits
+    repaired first so a clause is not cut short of the claim it answers.
+
+    Separators are preserved across a repair: rejoining with a space would
+    erase a line break that `_POLARITY_SCOPE` still has to split on.
+    """
+    parts = _PASSAGE_BOUNDARY_CAPTURING.split(evidence_text)
+    sentences: list[str] = []
+    # `re.split` with one capturing group yields text, separator, text, ...
+    for index in range(0, len(parts), 2):
+        fragment = parts[index]
+        if not fragment or not fragment.strip():
+            continue
+        separator = parts[index - 1] if index else ""
+        if (
+            sentences
+            and separator
+            and _ends_with_abbreviation(sentences[-1])
+            and _continues_sentence(fragment)
+        ):
+            sentences[-1] = f"{sentences[-1]}{separator}{fragment}"
+        else:
+            sentences.append(fragment)
+    scopes: list[str] = []
+    for sentence in sentences:
+        for scope in _POLARITY_SCOPE.split(sentence):
+            if not scope or not scope.strip():
+                continue
+            # An exception qualifies whatever precedes it, across a line break
+            # too. Left on its own, "except for water damage" on its own line
+            # made the clause above it read as unconditional coverage and
+            # supported a claim about the excluded case at 0.800.
+            if scopes and _EXCEPTION_MARKER.match(scope.strip()):
+                scopes[-1] = f"{scopes[-1]} {scope.strip()}"
+            else:
+                scopes.append(scope)
+    return scopes
+
+
+def _polarity_alignment(claim_tokens: set[str], evidence_text: str) -> tuple[bool | None, float]:
+    """Polarity of the clause a claim aligns to, how much of the claim that
+    clause covers, and which of its tokens. `(None, overlap, covered)` when
+    polarity cannot be established.
+
+    Polarity is a property of the clause a claim aligns to, not of the
+    document. Read from the whole document, one exclusion clause gave every
+    non-negated claim about that document the opposite sign: a verbatim
+    sentence of the warranty policy scored -1.0 because a later sentence
+    contains "not".
+
+    `None` means the best-overlapping clauses disagree about polarity. On the
+    warranty policy, "The warranty covers accidental damage" overlaps the
+    covered-defects sentence and the exclusion clause equally (0.500 each);
+    either choice asserts a sign the alignment does not establish, and taking
+    the first match marks a false claim SUPPORTED.
+
+    The returned overlap is what bounds a support verdict. Polarity alone is
+    not enough: "The warranty covers accidental damage under normal use" takes
+    non-negated polarity from the covered-defects sentence at 0.714 while
+    borrowing `accidental` and `damage` from the exclusion clause to reach
+    1.000 document-wide, and scored +1.000. A caller must size support by the
+    clause that supplied the polarity, not by the document.
+
+    The covered tokens are what tells a denial of this claim from a denial of
+    some other property of the same subject. A clause carrying an exception
+    marker contributes both polarities, so it decides nothing on its own.
+    """
+    if not claim_tokens:
+        return None, 0.0
+    best_overlap = 0.0
+    statuses: set[bool] = set()
+    for scope in _polarity_scopes(evidence_text):
+        tokens = _content_tokens(scope)
+        if not tokens:
+            continue
+        overlap = len(claim_tokens & tokens) / len(claim_tokens)
+        scope_statuses = (
+            {True, False} if _EXCEPTION_MARKER.search(scope) else {bool(tokens & _NEGATION_WORDS)}
+        )
+        if overlap > best_overlap + _ALIGNMENT_EPSILON:
+            best_overlap, statuses = overlap, set(scope_statuses)
+        elif abs(overlap - best_overlap) <= _ALIGNMENT_EPSILON and best_overlap > 0.0:
+            statuses |= scope_statuses
+    if best_overlap <= 0.0 or len(statuses) != 1:
+        return None, best_overlap
+    return next(iter(statuses)), best_overlap
+
+
 @dataclass(frozen=True)
 class MappingResult:
     """An `EvidenceMapper`'s judgment for one claim: internal to a JudgeProvider,
@@ -215,19 +398,43 @@ class SimpleEvidenceMapper(EvidenceMapper):
     semantic similarity, NLI models, or the FactLama SLM.
     """
 
+    #: Bumped whenever support or contradiction derivation changes the verdict
+    #: for unchanged inputs. Providers expose it as public state so
+    #: `core.provider_identity.configuration_fingerprint` separates
+    #: qualification records and calibration classes produced by different
+    #: derivations (ADR-010): identical thresholds with different derivation
+    #: are different evaluators, and scores from the two must not share an
+    #: identity.
+    ALGORITHM_REVISION = "2"
+
     def __init__(
         self,
         match_threshold: float = 0.5,
         contradiction_threshold: float = 0.7,
+        support_threshold: float | None = None,
     ) -> None:
         """Initialize the evidence mapper.
 
         Args:
-            match_threshold: Threshold for considering evidence as supporting.
-            contradiction_threshold: Threshold for detecting contradictions.
+            match_threshold: Relevance floor -- how much of a claim an evidence
+                item must cover to be considered at all. This is not the
+                supporting cutoff; it only decides which evidence is a
+                candidate.
+            contradiction_threshold: Cutoff for a CONTRADICTED verdict, on the
+                magnitude of negative support.
+            support_threshold: Cutoff for a SUPPORTED verdict. Defaults to
+                `contradiction_threshold`, which is where the positive cutoff
+                was previously read from while `match_threshold` documented
+                itself as filling that role. Naming it keeps the existing
+                0.7 relevance / 0.8 support / 0.8 contradiction behaviour and
+                makes the positive cutoff a calibration decision rather than a
+                side effect of the contradiction setting.
         """
         self.match_threshold = match_threshold
         self.contradiction_threshold = contradiction_threshold
+        self.support_threshold = (
+            contradiction_threshold if support_threshold is None else support_threshold
+        )
 
     def map_evidence(
         self,
@@ -261,7 +468,14 @@ class SimpleEvidenceMapper(EvidenceMapper):
 
             if relevance >= self.match_threshold:
                 matches.append((ev.evidence_id, support, relevance))
-                best_support = max(best_support, support)
+                # Most decisive evidence, by magnitude. A signed `max` seeded
+                # at 0.0 could never select a negative support, which made the
+                # CONTRADICTED branch below unreachable whenever any item
+                # scored >= 0 -- so a contradicting source collapsed to
+                # AMBIGUOUS_EVIDENCE instead. A negative support wins an equal
+                # magnitude: withhold rather than affirm.
+                if (abs(support), support < 0) > (abs(best_support), best_support < 0):
+                    best_support = support
 
         # Check for numerical contradictions
         contradicting_id = self._check_numerical_contradiction(claim.text, evidence)
@@ -272,14 +486,24 @@ class SimpleEvidenceMapper(EvidenceMapper):
             reason = "Numerical values in claim contradict evidence"
         # Determine verdict based on evidence
         elif matches:
-            if best_support >= self.contradiction_threshold:
+            if best_support >= self.support_threshold:
                 verdict = ClaimVerdict.SUPPORTED
-                evidence_ids = [eid for eid, support, _ in matches if support >= 0]
+                # Cite only the evidence that meets the bar the verdict was
+                # decided on. `support >= 0` also cited items contributing
+                # nothing -- a relevant passage whose alignment was too
+                # ambiguous to establish polarity scores exactly 0.0, so a
+                # claim could be SUPPORTED by one source while citing a second
+                # that never supported it.
+                evidence_ids = [
+                    eid for eid, support, _ in matches if support >= self.support_threshold
+                ]
                 rationale_code = RationaleCode.PARAPHRASED_SUPPORT
                 reason = "Claim is supported by evidence"
             elif best_support <= -self.contradiction_threshold:
                 verdict = ClaimVerdict.CONTRADICTED
-                evidence_ids = [eid for eid, support, _ in matches if support < 0]
+                evidence_ids = [
+                    eid for eid, support, _ in matches if support <= -self.contradiction_threshold
+                ]
                 rationale_code = RationaleCode.CONTRADICTION_DETECTED
                 reason = "Claim contradicts evidence"
             else:
@@ -321,20 +545,60 @@ class SimpleEvidenceMapper(EvidenceMapper):
         overlap = claim_words & evidence_words
         relevance = len(overlap) / len(claim_words) if claim_words else 0.0
 
-        # Check for negation (simple heuristic for contradiction)
-        negation_words = {"not", "no", "never", "neither", "nobody", "nothing", "none"}
-        has_negation_in_claim = bool(claim_words & negation_words)
-        has_negation_in_evidence = bool(evidence_words & negation_words)
+        if relevance < self.match_threshold:
+            return 0.0, relevance
 
-        # If both have same negation status and high overlap, likely supported
-        # If different negation status and high overlap, likely contradicted
-        if relevance >= self.match_threshold:
-            # Negative support = contradiction; positive = agreement.
-            support = -relevance if has_negation_in_claim != has_negation_in_evidence else relevance
-        else:
-            support = 0.0
+        # Polarity comes from the clause the claim aligns to. Compared against
+        # the whole document this asked only "does any sentence here contain a
+        # negation word", so a policy document's single exclusion clause
+        # inverted the sign for every non-negated claim about it.
+        evidence_negated, aligned_overlap = _polarity_alignment(claim_words, evidence_text)
+        if evidence_negated is None:
+            # Alignment too ambiguous to establish polarity. Relevance still
+            # stands, so the item remains a candidate and the verdict falls to
+            # AMBIGUOUS_EVIDENCE rather than asserting either sign.
+            return 0.0, relevance
 
-        return support, relevance
+        if bool(claim_words & _NEGATION_WORDS) != evidence_negated:
+            # An apparent polarity conflict withholds: this mapper does not
+            # turn one into a contradiction. Establishing that a negation
+            # denies *this claim* requires knowing what the negation governs,
+            # which the words alone do not say. Five successively stricter
+            # lexical rules were tried and every one admitted a false
+            # CONTRADICTED at -1.000 -- coverage magnitude, the claim's
+            # trailing content token, tokens confined to a single clause, full
+            # token coverage, and finally a single predicate negation compared
+            # over full wording. The last still could not see an embedded
+            # clause: "It is possible that orders are shipped from Canada"
+            # against "...are not shipped from Canada", and "If a receipt is
+            # submitted, the request is processed" against "If a receipt is
+            # not submitted, ...", each differ by one "not" after an auxiliary
+            # while both statements can be true.
+            #
+            # Near-verbatim negation does work on a simple sentence -- one true
+            # positive across 154 claim/document pairs of the demo corpus --
+            # but a detector that narrow should not drive a verdict a reader
+            # acts on, so contradiction by polarity is deferred to a provider
+            # that can establish scope (NLI or a judge).
+            #
+            # Deliberate consequence: nothing here returns negative support, so
+            # `map_evidence`'s CONTRADICTED branch is unreachable through this
+            # mapper, and `NUMERICAL_CONTRADICTION` is its only contradiction.
+            # That branch and the magnitude-based `best_support` selection are
+            # kept rather than deleted because the negative range of
+            # `_calculate_support` is part of this extension point's contract:
+            # a scope-aware implementation supplies it without re-deriving how
+            # the verdict is reached.
+            return 0.0, relevance
+
+        # Support is universal: one clause has to establish the whole claim.
+        # Sized by document-wide relevance instead, a claim could take its
+        # polarity from one sentence and borrow the tokens it was missing from
+        # another -- "The warranty covers accidental damage under normal use"
+        # read non-negated polarity off the covered-defects sentence at 0.714
+        # and reached 1.000 using `accidental` and `damage` from the exclusion
+        # clause that contradicts it.
+        return aligned_overlap, relevance
 
     def _calculate_confidence(
         self,

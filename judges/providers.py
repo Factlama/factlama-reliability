@@ -137,11 +137,30 @@ class RuleBasedProvider(JudgeProvider):
         """Initialize the rule-based provider.
 
         Args:
-            support_threshold: Threshold for considering evidence as supporting.
-            contradiction_threshold: Threshold for detecting contradictions.
+            support_threshold: Relevance floor passed to the mapper's
+                `match_threshold` -- how much of a claim an evidence item must
+                cover to be a candidate. Despite the name it is not the
+                positive cutoff; that is the mapper's own `support_threshold`,
+                which defaults to `contradiction_threshold`. The name is kept
+                because `core.provider_identity.configuration_fingerprint`
+                hashes public attribute names, so renaming it would change
+                this provider's identity and orphan existing qualification
+                records (ADR-010).
+            contradiction_threshold: Cutoff for a CONTRADICTED verdict, and the
+                mapper's default positive cutoff.
         """
         self.support_threshold = support_threshold
         self.contradiction_threshold = contradiction_threshold
+        # Verdict behaviour, not a tunable: passage-local polarity and a
+        # reachable contradiction branch decide differently from the previous
+        # derivation at these same thresholds. Exposed as public state so the
+        # configuration fingerprint -- and every calibration class and
+        # qualification record keyed on it -- separates the two. Without it,
+        # scores produced before and after this change share one identity
+        # while disagreeing about the same inputs.
+        from core.evidence import SimpleEvidenceMapper
+
+        self.evidence_algorithm_revision = SimpleEvidenceMapper.ALGORITHM_REVISION
 
     @property
     def name(self) -> str:

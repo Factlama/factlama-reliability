@@ -523,3 +523,43 @@ class TestNLIProviderLabelResolution:
         not silently misinterpreted as entailment/neutral/contradiction."""
         with pytest.raises(RuntimeError, match="does not expose recognizable"):
             self.provider._resolve_label_indices({0: "LABEL_0", 1: "LABEL_1"})
+
+
+class TestRuleBasedProviderEvaluatorIdentity:
+    """Passage-local polarity and a reachable contradiction branch decide
+    differently from the previous derivation at the same thresholds. The
+    threshold API and its 0.7 / 0.8 defaults are deliberately unchanged, so
+    nothing in the provider's tunable state would distinguish the two and
+    scores from both derivations would share one calibration class and one
+    qualification record (ADR-010). The revision is public state so
+    `configuration_fingerprint` separates them.
+    """
+
+    def test_thresholds_and_their_names_are_preserved(self) -> None:
+        """`configuration_fingerprint` hashes public attribute names, so
+        renaming `support_threshold` to describe its actual relevance-floor
+        role would itself change identity and orphan existing records."""
+        provider = RuleBasedProvider()
+
+        assert provider.support_threshold == 0.7
+        assert provider.contradiction_threshold == 0.8
+
+    def test_evaluator_revision_is_exposed_as_public_state(self) -> None:
+        from core.evidence import SimpleEvidenceMapper
+        from core.provider_identity import configuration_fingerprint
+
+        provider = RuleBasedProvider()
+
+        assert provider.evidence_algorithm_revision == SimpleEvidenceMapper.ALGORITHM_REVISION
+        assert "evidence_algorithm_revision" in vars(provider)
+        assert configuration_fingerprint(provider) is not None
+
+    def test_identity_differs_from_the_previous_derivation(self) -> None:
+        """The fingerprint recorded for the superseded derivation, which ran
+        the same 0.7/0.8 thresholds. A shared identity would let old
+        qualification records vouch for new verdict behaviour."""
+        from core.provider_identity import configuration_fingerprint
+
+        superseded_fingerprint = "18e010748f456723"
+
+        assert configuration_fingerprint(RuleBasedProvider()) != superseded_fingerprint
