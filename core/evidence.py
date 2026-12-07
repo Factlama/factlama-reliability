@@ -1,11 +1,127 @@
 """Evidence mapping module."""
 
+import re
+import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from schemas.claims import Claim, ClaimVerdict, RationaleCode
 from schemas.evidence import Evidence
 from schemas.tenancy import TenantContext
+
+# Issue #6: word overlap compared raw whitespace-separated tokens, so Markdown
+# emphasis, a trailing comma, or an appended source marker made `cushion` and
+# `cushion**`, or `$174.98,` and `**$174.98**【1†L13-L14】.`, different words. A
+# correct price confirmed by the catalog scored 0.30 relevance and came back
+# UNSUPPORTED. Normalize presentation before comparing, and compare the same
+# way everywhere -- relevance, negation, and the numeric check all have to see
+# one tokenization or they disagree about the same sentence.
+_CITATION_MARKER = re.compile(r"【[^】]*】|\[\d+(?:[†‡:,-]\S*)?\]")
+# Every dash-like code point folds to ASCII: hyphen, non-breaking hyphen,
+# figure/en/em/horizontal dash, minus sign and hyphen bullet.
+_DASH_FAMILY = re.compile("[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u2043]")
+# Stripped from a token's edges only, never from inside it. Written as
+# character sets for `str.strip` rather than a regex: the set is the whole
+# rule, and nothing here needs escaping to be read correctly.
+# Curly quotes and dashes are spelled as code points: the character set *is*
+# the rule here, so each member should be unambiguous to read.
+_QUOTES = "'\"\u201c\u201d\u2018\u2019"
+_DASHES = "\u2014\u2013-"
+_LEADING_NOISE = f"*_`~{_QUOTES}([{{<"
+_TRAILING_NOISE = f"*_`~{_QUOTES})]}}>,.;:!?{_DASHES}"
+
+# Function words carry no evidential content, so counting them in the
+# denominator penalizes a claim for being a sentence. Negation words are
+# deliberately absent: `_calculate_support` reads them to tell agreement from
+# contradiction, and dropping them would silently turn a contradiction into
+# support.
+_FUNCTION_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "but",
+        "by",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "their",
+        "there",
+        "these",
+        "this",
+        "those",
+        "to",
+        "was",
+        "were",
+        "which",
+        "with",
+    }
+)
+
+
+def _normalize_token(token: str) -> str:
+    """Strip presentation from one token, keeping what carries meaning.
+
+    Emphasis, quotes, brackets and trailing punctuation go. Characters
+    *inside* a token stay: `$174.98` keeps its currency and decimal point,
+    and `osc-gam-006` keeps its hyphens, so a price or a SKU still only
+    matches the same price or SKU.
+    """
+    return token.lower().lstrip(_LEADING_NOISE).rstrip(_TRAILING_NOISE)
+
+
+def _fold(text: str) -> str:
+    """Fold characters that differ only in presentation.
+
+    A generated answer and a source document routinely spell the same token
+    with different code points. An answer writes `Long-Range` and
+    `OSC-NET-009` with U+2011 NON-BREAKING HYPHEN where a catalog uses
+    U+002D HYPHEN-MINUS, and `SKU OSC...` with U+202F NARROW NO-BREAK SPACE
+    where a catalog uses a space. Compared raw, those are simply different
+    words, and a confirmed product and SKU stop matching their own catalog
+    row.
+
+    NFKC handles the space and the compatibility forms. It maps
+    NON-BREAKING HYPHEN to HYPHEN, not to ASCII, so the dash family is
+    folded explicitly afterwards. Digits are untouched, so a different price
+    or a different SKU number still differs.
+    """
+    return _DASH_FAMILY.sub("-", unicodedata.normalize("NFKC", text))
+
+
+def _content_tokens(text: str) -> set[str]:
+    """The comparable words in `text`, without presentation or function words."""
+    stripped = _CITATION_MARKER.sub(" ", _fold(text))
+    tokens = {_normalize_token(token) for token in stripped.split()}
+    return {token for token in tokens if token and token not in _FUNCTION_WORDS}
+
+
+def _asserted_numbers(text: str) -> set[str]:
+    """Numbers the text actually asserts, as a set.
+
+    Source markers are removed first: `【1†L13-L14】` is a pointer to a line
+    range, not a claim that anything equals 1, 13 or 14. A set, not a list,
+    because two texts stating the same facts in a different order do not
+    disagree.
+    """
+    return set(re.findall(r"\d+(?:\.\d+)?", _CITATION_MARKER.sub(" ", _fold(text))))
 
 
 @dataclass(frozen=True)
@@ -197,9 +313,10 @@ class SimpleEvidenceMapper(EvidenceMapper):
         Returns:
             Tuple of (support, relevance) scores.
         """
-        # Simple word overlap for relevance
-        claim_words = set(claim.lower().split())
-        evidence_words = set(evidence_text.lower().split())
+        # Word overlap for relevance, over normalized content tokens so
+        # presentation does not decide the verdict (issue #6).
+        claim_words = _content_tokens(claim)
+        evidence_words = _content_tokens(evidence_text)
 
         overlap = claim_words & evidence_words
         relevance = len(overlap) / len(claim_words) if claim_words else 0.0
@@ -260,28 +377,30 @@ class SimpleEvidenceMapper(EvidenceMapper):
             The ID of the first evidence found to numerically contradict the
             claim, or None if none do.
         """
-        import re
-
-        # Extract numbers from claim
-        claim_numbers = re.findall(r"\d+(?:\.\d+)?", claim)
+        claim_numbers = _asserted_numbers(claim)
         if not claim_numbers:
             return None
 
         for ev in evidence:
             ev_text = ev.content or ""
-            # Extract numbers from evidence
-            evidence_numbers = re.findall(r"\d+(?:\.\d+)?", ev_text)
+            evidence_numbers = _asserted_numbers(ev_text)
             if not evidence_numbers:
                 continue
 
-            # Check if there's high text similarity but different numbers
-            claim_words = set(claim.lower().split())
-            ev_words = set(ev_text.lower().split())
+            claim_words = _content_tokens(claim)
+            ev_words = _content_tokens(ev_text)
             overlap = claim_words & ev_words
             similarity = len(overlap) / len(claim_words) if claim_words else 0.0
 
-            # If texts are similar (> 60% word overlap) but numbers differ, it's a contradiction
-            if similarity > 0.6 and claim_numbers != evidence_numbers:
+            # Similar text asserting a number this evidence does not contain is
+            # a contradiction. Comparing the two number *lists* for equality
+            # instead (issue #6) made a catalog row contradict a price it
+            # actually confirmed, because the row also carried a SKU, a stock
+            # count and a warranty term the answer never mentioned. What
+            # matters is whether every number the claim asserts is present,
+            # not whether the two texts happen to list the same quantities in
+            # the same order.
+            if similarity > 0.6 and claim_numbers - evidence_numbers:
                 return ev.evidence_id
 
         return None
