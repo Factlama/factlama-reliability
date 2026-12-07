@@ -1703,3 +1703,178 @@ class TestCatalogFieldRegressions:
             self._map("Company X was founded in 2018.", "Company X was founded in 2018.").verdict
             == ClaimVerdict.SUPPORTED
         )
+
+
+class TestWholeClaimSupport:
+    """G11 / ADR-028 §2: a support finding must establish the *whole* claim, by a named
+    capability, not a sufficient fraction of it.
+
+    Issue #8's defect was arithmetic. Support was an overlap ratio, so an unstated
+    property was subsidised by the true fields around it: restating more of the row made
+    the fabrication a smaller share of the claim and therefore cheaper to carry. The
+    same ratio could not see word order, so a reversed relationship restated its own
+    evidence.
+    """
+
+    ROW = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+        "supplied by NovaTech Imports, 24-month warranty."
+    )
+    PROJECTOR = (
+        "**Owl Beam Smart Projector Light** (SKU OSC-SMH-009) - $85.54, 143 units in stock, "
+        "supplied by SmartHome Dynamics Ltd., 24-month warranty."
+    )
+
+    def _map(self, claim: str, evidence_text: str):
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        return mapper.map_evidence(
+            Claim(claim_id="claim_001", text=claim),
+            [Evidence(evidence_id="source-1", content=evidence_text)],
+        )
+
+    def _capability(self, claim: str, evidence_text: str) -> str | None:
+        from core.evidence import _establishes_whole_claim
+
+        return _establishes_whole_claim(claim, evidence_text, 0.7)
+
+    def test_an_unstated_property_is_not_supported(self) -> None:
+        """Issue #8's reproduction. The row states price, stock, supplier and warranty
+        and says nothing about portability."""
+        result = self._map(
+            "The Owl Beam Smart Projector Light (SKU OSC-SMH-009) is portable.", self.PROJECTOR
+        )
+
+        assert result.verdict != ClaimVerdict.SUPPORTED
+        assert result.evidence_ids == []
+
+    def test_restating_true_fields_does_not_buy_the_fabrication(self) -> None:
+        """The sharper form: padding the claim with the row's real price, stock,
+        supplier and warranty took alignment from 0.750 to 0.895 and bought a
+        `SUPPORTED` for the invented property. One unaccounted word now denies support
+        however much else matches."""
+        padded = (
+            "The Owl Beam Smart Projector Light is priced at $85.54, 143 units in stock, "
+            "supplied by SmartHome Dynamics Ltd., 24-month warranty, and is portable."
+        )
+
+        assert self._map(padded, self.PROJECTOR).verdict != ClaimVerdict.SUPPORTED
+        assert self._capability(padded, self.PROJECTOR) is None
+
+    def test_a_reversed_relationship_is_not_supported_by_its_own_reverse(self) -> None:
+        """Identical token sets, opposite assertions. An overlap ratio cannot separate
+        them; relative word order can."""
+        for claim, evidence_text in (
+            ("The buyer pays the seller.", "The seller pays the buyer."),
+            ("Orders ship from Canada to Mexico.", "Orders ship from Mexico to Canada."),
+        ):
+            assert self._map(claim, evidence_text).verdict != ClaimVerdict.SUPPORTED, claim
+
+    def test_a_reversed_relation_inside_a_catalog_row_is_not_supported(self) -> None:
+        """Found by probing this fix, not by review. Excusing `supplies` as a field name
+        let the claim reverse the supply relation and still be supported, because the
+        only word separating the two readings was the one being excused. A word carrying
+        a relation's direction is never excused."""
+        assert (
+            self._map(
+                "The Owl Nest Smart Plug (SKU OSC-SMH-001) supplies NovaTech Imports.", self.ROW
+            ).verdict
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_swapped_entities_in_a_catalog_row_are_not_supported(self) -> None:
+        """Also found by probing. The catalog reorder allowance passed any permutation
+        of a row's words while it rested on an identified passage alone; it now rests on
+        a matched field value, and this claim asserts no field for the row to agree
+        with."""
+        assert (
+            self._map(
+                "NovaTech Imports (SKU OSC-SMH-001) is supplied by Owl Nest Smart Plug.", self.ROW
+            ).verdict
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_a_verbatim_restatement_is_supported_and_names_its_capability(self) -> None:
+        claim = "The Owl Nest Smart Plug (SKU OSC-SMH-001) is supplied by NovaTech Imports."
+
+        assert self._map(claim, self.ROW).verdict == ClaimVerdict.SUPPORTED
+        assert self._capability(claim, self.ROW) == "verbatim"
+
+    def test_a_catalog_field_reorder_is_supported_and_names_its_capability(self) -> None:
+        """A row states its fields positionally, so a claim restating them may reorder
+        them -- licensed by a matched field value, not by the identifier alone."""
+        claim = (
+            "Owl Nest Smart Plug (SKU OSC-SMH-001) supplied by NovaTech Imports "
+            "is priced at $24.99."
+        )
+
+        assert self._map(claim, self.ROW).verdict == ClaimVerdict.SUPPORTED
+        assert self._capability(claim, self.ROW) == "catalog-field"
+
+    def test_a_field_name_the_passage_omits_does_not_deny_support(self) -> None:
+        """A row writes "- $24.99" where a claim writes "is priced at $24.99". The words
+        that differ label a field rather than assert anything, so they are excused --
+        otherwise every legitimate restatement of a catalog row would fail, which
+        `CONTRACTS.md` forbids: paraphrase is not rejected solely for lacking shared
+        words."""
+        from core.evidence import _unaccounted_assertions
+
+        assert (
+            _unaccounted_assertions("The Owl Nest Smart Plug is priced at $24.99.", self.ROW)
+            == set()
+        )
+
+
+class TestConflictStopReadsPolarity:
+    """G11 / ADR-028 §2: a differing value proves a conflict only once the claim is
+    established as *asserting* that value."""
+
+    ROW = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+        "supplied by NovaTech Imports, 24-month warranty, Wi-Fi smart plug with "
+        "voice-assistant support, ships from the Chicago Distribution Center."
+    )
+
+    def _map(self, claim: str):
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        return mapper.map_evidence(
+            Claim(claim_id="claim_001", text=claim),
+            [Evidence(evidence_id="source-1", content=self.ROW)],
+        )
+
+    def test_the_extractor_is_still_blind_to_negation(self) -> None:
+        """Recorded rather than fixed here. The guard below exists because of it, and
+        this test is what fails if someone concludes the extractor reads polarity."""
+        from core.evidence import _comparable_quantities
+
+        assert _comparable_quantities("costs $349") == _comparable_quantities("does not cost $349")
+
+    def test_a_negated_price_claim_is_not_contradicted_by_the_correct_price(self) -> None:
+        """The pair, asserted together. Reproduced as CONTRADICTED at 0.840 alignment
+        before this guard, while the same claim withheld at 0.778 against a shorter row
+        -- only the threshold separated a false contradiction from a withholding."""
+        negated = (
+            "The Owl Nest Smart Plug (SKU OSC-SMH-001) does not cost $349; it has 349 units "
+            "in stock, is supplied by NovaTech Imports, has a 24-month warranty, is a Wi-Fi "
+            "smart plug with voice-assistant support, and ships from the Chicago "
+            "Distribution Center."
+        )
+
+        assert self._map(negated).verdict != ClaimVerdict.CONTRADICTED
+
+    def test_the_positive_claim_is_still_contradicted(self) -> None:
+        positive = (
+            "The Owl Nest Smart Plug (SKU OSC-SMH-001) costs $349, 349 units in stock, "
+            "supplied by NovaTech Imports, 24-month warranty."
+        )
+        row = (
+            "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+            "supplied by NovaTech Imports, 24-month warranty."
+        )
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        result = mapper.map_evidence(
+            Claim(claim_id="claim_001", text=positive),
+            [Evidence(evidence_id="source-1", content=row)],
+        )
+
+        assert result.verdict == ClaimVerdict.CONTRADICTED
+        assert result.rationale_code == RationaleCode.NUMERICAL_CONTRADICTION

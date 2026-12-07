@@ -704,6 +704,150 @@ def _polarity_scopes(evidence_text: str) -> list[str]:
     return scopes
 
 
+# Words that name a catalog field rather than assert anything about the product. A
+# claim restating a row says "is priced at $24.99" where the row says "- $24.99"; the
+# words that differ are structural, not content. Auxiliaries are listed for the same
+# reason. Negation words are deliberately absent: "not" is meaning-bearing, and leaving
+# it unaccounted for is what stops a negated claim being supported by an affirming row.
+# Only words that *label* a field may be excused. A word carrying the direction of a
+# relation may not: excusing "supplies" let "The Owl Nest Smart Plug supplies NovaTech
+# Imports" be supported by a row saying NovaTech supplies the plug, because the only
+# word separating the two readings was the one being excused. `supplied`, `covered` and
+# the like are therefore absent, so a claim using them is supported only where the
+# passage states them too.
+_STRUCTURAL_WORDS = frozenset(
+    {
+        "price",
+        "priced",
+        "prices",
+        "pricing",
+        "cost",
+        "costs",
+        "costing",
+        "sell",
+        "sells",
+        "selling",
+        "retail",
+        "retails",
+        "listed",
+        "listing",
+        "stock",
+        "stocked",
+        "unit",
+        "units",
+        "item",
+        "items",
+        "inventory",
+        "available",
+        "remaining",
+        "warranty",
+        "warranties",
+        "guarantee",
+        "sku",
+        "month",
+        "months",
+        "year",
+        "years",
+        "day",
+        "days",
+        "does",
+        "do",
+        "did",
+    }
+)
+
+
+def _content_token_sequence(text: str) -> list[str]:
+    """`_content_tokens` in reading order, first occurrence kept.
+
+    Order is what separates an assertion from its reversal: "The buyer pays the
+    seller" and "The seller pays the buyer" have identical token sets.
+    """
+    stripped = _CITATION_MARKER.sub(" ", _fold(text))
+    sequence: list[str] = []
+    for raw in stripped.split():
+        token = _normalize_token(raw)
+        if token and token not in _FUNCTION_WORDS and token not in sequence:
+            sequence.append(token)
+    return sequence
+
+
+def _is_ordered_subsequence(claim_sequence: list[str], passage_sequence: list[str]) -> bool:
+    """Whether the claim's words appear in the passage in the same relative order."""
+    position = 0
+    for token in claim_sequence:
+        try:
+            position = passage_sequence.index(token, position) + 1
+        except ValueError:
+            return False
+    return True
+
+
+def _unaccounted_assertions(claim: str, passage: str) -> set[str]:
+    """Meaning-bearing claim words the passage neither states nor merely names a field
+    with.
+
+    This is the whole-claim test. A claim that restates a row's price, stock, supplier
+    and warranty and adds `portable` leaves exactly one word unaccounted for, and that
+    is enough to deny support -- previously the invented property was *subsidised* by
+    the true fields around it, because support was a fraction and restating more of the
+    row made the fabrication a smaller share of the claim.
+    """
+    return _content_tokens(claim) - _content_tokens(passage) - _STRUCTURAL_WORDS
+
+
+def _establishes_whole_claim(claim: str, passage: str, alignment_threshold: float) -> str | None:
+    """Which capability establishes the whole of `claim` from `passage`, or None.
+
+    Two conditions, each requiring the whole claim rather than a sufficient fraction of
+    it:
+
+    - `verbatim`: every meaning-bearing word of the claim appears in the passage, in the
+      same relative order. Order is the condition a set comparison cannot express, and
+      without it a reversed relationship restates its own evidence.
+    - `catalog-field`: the passage identifies the same entity, and every word of the
+      claim is either stated by the passage or a field name. One unaccounted word denies
+      support however much else matches.
+
+    Returns the capability name so the caller can record why the claim was established,
+    which ADR-028 requires of any tier that ends a chain.
+    """
+    claim_sequence = _content_token_sequence(claim)
+    if not claim_sequence:
+        return None
+    if _unaccounted_assertions(claim, passage):
+        return None
+
+    claim_identifiers = _stated_identifiers(claim)
+    passage_identifiers = _stated_identifiers(passage)
+    if claim_identifiers and not (claim_identifiers & passage_identifiers):
+        # The claim names an entity the passage does not.
+        return None
+
+    # Order is checked over the claim words the passage actually states. A word
+    # excused as a field name need not appear -- a row writes "- $24.99" where the
+    # claim writes "is priced at $24.99" -- but every word that does appear must appear
+    # in the claim's order, which is what separates an assertion from its reversal.
+    passage_sequence = _content_token_sequence(passage)
+    stated = set(passage_sequence)
+    if _is_ordered_subsequence([t for t in claim_sequence if t in stated], passage_sequence):
+        return "verbatim"
+
+    # A catalog row states its fields positionally rather than in prose order, so a
+    # claim restating them may legitimately reorder them. What licenses that latitude is
+    # a matched field *value*, not merely an identified passage: ADR-028 §2 requires
+    # every assertion to map to a qualified field and match. Without that requirement
+    # the allowance passed any permutation of a row's words -- "NovaTech Imports (SKU
+    # OSC-SMH-001) is supplied by Owl Nest Smart Plug" reversed the supply relation and
+    # was supported, because it asserts no quantity for the row to disagree with.
+    claim_fields = _catalog_quantities(claim)
+    if passage_identifiers and claim_fields:
+        passage_fields = _catalog_quantities(passage)
+        if all(passage_fields.get(role) == value for role, value in claim_fields.items()):
+            return "catalog-field"
+    return None
+
+
 def _stated_identifiers(text: str) -> set[str]:
     """Identifiers the text names, lower-cased.
 
@@ -884,6 +1028,15 @@ def competing_quantity(claim: str, evidence_text: str, alignment_threshold: floa
     """
     claim_quantities = _catalog_quantities(claim)
     if not claim_quantities:
+        return None
+    if _content_tokens(claim) & _NEGATION_WORDS:
+        # A differing value proves a conflict only once the claim is established as
+        # *asserting* that value. The extractor is blind to polarity -- "does not cost
+        # $349" and "costs $349" both read as price:usd 349 -- so a true negated claim
+        # was CONTRADICTED by the correct price whenever alignment cleared the bar
+        # (reproduced at 0.840; the same claim withholds at 0.778 against a shorter
+        # row). Until polarity is part of the comparison, a negated claim escalates
+        # rather than being contradicted by its own evidence. ADR-028 §2.
         return None
     passage, overlap = _aligned_passage(claim, evidence_text)
     if not passage or overlap < alignment_threshold:
@@ -1289,14 +1442,20 @@ class SimpleEvidenceMapper(EvidenceMapper):
         ):
             return 0.0, relevance
 
-        # Support is universal: one clause has to establish the whole claim.
-        # Sized by document-wide relevance instead, a claim could take its
-        # polarity from one sentence and borrow the tokens it was missing from
-        # another -- "The warranty covers accidental damage under normal use"
-        # read non-negated polarity off the covered-defects sentence at 0.714
-        # and reached 1.000 using `accidental` and `damage` from the exclusion
-        # clause that contradicts it.
-        return aligned_overlap, relevance
+        # Support requires the aligned passage to establish the *whole* claim, not a
+        # sufficient fraction of it. As a fraction, an unstated property was subsidised
+        # by the true fields around it: "(SKU OSC-SMH-009) is priced at $85.54, 143
+        # units in stock, supplied by SmartHome Dynamics Ltd., 24-month warranty, and is
+        # portable." reached 0.895 and was SUPPORTED, and restating *more* of the row
+        # made the fabrication cheaper. A reversed relationship restated its own
+        # evidence for the same reason -- an overlap ratio cannot see word order.
+        #
+        # ADR-028 §2: a support finding is established only by a named capability, and
+        # the capability is recorded so a wrong one is auditable.
+        passage, _ = _aligned_passage(claim, evidence_text)
+        if passage and _establishes_whole_claim(claim, passage, self.match_threshold):
+            return aligned_overlap, relevance
+        return 0.0, relevance
 
     def _calculate_confidence(
         self,
