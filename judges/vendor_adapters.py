@@ -78,6 +78,15 @@ class EmbeddingProvider(JudgeProvider):
         self.model_name = model_name
         self.support_threshold = support_threshold
         self.contradiction_threshold = contradiction_threshold
+        # The numeric rule this provider runs is shared with
+        # `SimpleEvidenceMapper`, so a change to which values compete changes
+        # this evaluator too. Exposed as public state so
+        # `configuration_fingerprint` separates records made under one
+        # revision of that rule from another; nothing else here would, since
+        # the model name and thresholds are unaffected by it.
+        from core.evidence import QUANTITY_RULE_REVISION
+
+        self.quantity_rule_revision = QUANTITY_RULE_REVISION
         self.device = device
         self._model: Any = None
 
@@ -167,11 +176,26 @@ class EmbeddingProvider(JudgeProvider):
                 claim.text, ev_text
             ) or self._check_negation_contradiction(claim.text, ev_text)
 
-            if has_contradiction_signal and similarity > self.support_threshold:
+            # `>=` at the same bar the support branch uses. With `>` a
+            # similarity of exactly the threshold skipped this branch and
+            # fell through to support, so a detected contradiction was
+            # reported as SUPPORTED at the boundary.
+            if has_contradiction_signal and similarity >= self.support_threshold:
                 # High semantic similarity but a detected contradiction
                 matches.append((ev.evidence_id, -similarity, similarity))
             elif similarity >= self.support_threshold:
-                matches.append((ev.evidence_id, similarity, similarity))
+                # A quantity the aligned passage never states is not supported
+                # by it, however close the embeddings are: cosine similarity
+                # reads the words around a price, not the price. Recorded as a
+                # match contributing nothing, so the verdict falls to
+                # AMBIGUOUS_EVIDENCE -- the same answer `SimpleEvidenceMapper`
+                # gives the identical claim and row.
+                from core.evidence import conflicting_identity, unstated_quantity
+
+                unverifiable = conflicting_identity(claim.text, ev_text) or unstated_quantity(
+                    claim.text, ev_text, self.NUMERIC_ALIGNMENT_THRESHOLD
+                )
+                matches.append((ev.evidence_id, 0.0 if unverifiable else similarity, similarity))
 
             if similarity > best_similarity:
                 best_similarity = similarity
@@ -180,7 +204,7 @@ class EmbeddingProvider(JudgeProvider):
         # Determine verdict
         if (
             best_evidence is not None
-            and best_similarity > self.support_threshold
+            and best_similarity >= self.support_threshold
             and (
                 self._check_numerical_contradiction(claim.text, best_evidence.content or "")
                 or self._check_negation_contradiction(claim.text, best_evidence.content or "")
@@ -198,14 +222,23 @@ class EmbeddingProvider(JudgeProvider):
             best_support = max(support for _, support, _ in matches)
             if best_support >= self.support_threshold:
                 verdict = ClaimVerdict.SUPPORTED
-                evidence_ids = [eid for eid, support, _ in matches if support >= 0]
+                # Cite only rows that clear the bar the verdict was decided
+                # on. `support >= 0` also cited rows contributing nothing: a
+                # stock-only row scores exactly 0.0 under the quantity guard,
+                # so a claim supported by the price row was cited to both.
+                # `SimpleEvidenceMapper` already restricts citations this way.
+                evidence_ids = [
+                    eid for eid, support, _ in matches if support >= self.support_threshold
+                ]
                 rationale_code = RationaleCode.PARAPHRASED_SUPPORT
                 reason = (
                     f"Claim semantically supported by evidence (similarity: {best_support:.2f})"
                 )
             elif best_support <= -self.contradiction_threshold:
                 verdict = ClaimVerdict.CONTRADICTED
-                evidence_ids = [eid for eid, support, _ in matches if support < 0]
+                evidence_ids = [
+                    eid for eid, support, _ in matches if support <= -self.contradiction_threshold
+                ]
                 rationale_code = RationaleCode.NUMERICAL_CONTRADICTION
                 reason = f"Claim contradicted by evidence (similarity: {abs(best_support):.2f})"
             else:
@@ -232,22 +265,32 @@ class EmbeddingProvider(JudgeProvider):
             reason=reason,
         )
 
+    #: Alignment bar for the numeric check: below this, the passage is not
+    #: established as being about the claim. Chosen against this repo's public
+    #: dev fixtures, like `_check_negation_contradiction`'s own threshold.
+    NUMERIC_ALIGNMENT_THRESHOLD = 0.6
+
     def _check_numerical_contradiction(self, claim: str, evidence_text: str) -> bool:
-        """Check for numerical contradictions between claim and evidence."""
-        claim_numbers = re.findall(r"\d+(?:\.\d+)?", claim)
-        evidence_numbers = re.findall(r"\d+(?:\.\d+)?", evidence_text)
+        """Whether `evidence_text` states a value competing with the claim.
 
-        if not claim_numbers or not evidence_numbers:
-            return False
+        Delegates to `core.evidence.competing_quantity`, the same rule
+        `SimpleEvidenceMapper` applies, so the two providers cannot disagree
+        about whether a row contradicts a claim.
 
-        # Check if there's high word overlap but different numbers
-        claim_words = set(claim.lower().split())
-        ev_words = set(evidence_text.lower().split())
-        overlap = claim_words & ev_words
-        similarity = len(overlap) / len(claim_words) if claim_words else 0.0
+        What this replaced was issue #6's root cause, still live here after
+        that fix landed in the mapper: it compared `re.findall` *lists* for
+        equality, and a one-number claim can never equal a catalog row's list
+        of price, SKU digits, stock count and warranty term. Its word overlap
+        was computed over raw `str.split`, so Markdown emphasis and a currency
+        symbol held similarity under the gate and masked the comparison --
+        normalizing the tokenization alone would have activated the bug rather
+        than fixed it.
+        """
+        from core.evidence import competing_quantity
 
-        # If texts are similar (> 60% word overlap) but numbers differ
-        return similarity > 0.6 and claim_numbers != evidence_numbers
+        return (
+            competing_quantity(claim, evidence_text, self.NUMERIC_ALIGNMENT_THRESHOLD) is not None
+        )
 
     def _check_negation_contradiction(self, claim: str, evidence_text: str) -> bool:
         """Catch the negation-blindness gap plain cosine similarity has:

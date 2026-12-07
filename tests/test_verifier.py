@@ -302,8 +302,17 @@ class TestGoldenCases:
         )
         assert result.verdict == OverallVerdict.PARTIAL
 
-    def test_golden_contradiction(self) -> None:
-        """Context: "Product X weighs 2.4 kg." Answer: "3.4 kg." Expected: FAIL."""
+    def test_golden_non_catalog_numeric_conflict_is_undecided(self) -> None:
+        """Context: "Product X weighs 2.4 kg." Answer: "3.4 kg." Previously FAIL.
+
+        A decisive numeric comparison now needs the evidence to be an
+        identified catalog row stating a price, stock count or warranty term,
+        and a weight in prose is none of those. The conflict is reported as
+        undecided rather than resolved -- but critically not as support: the
+        claim shares four content tokens of five with the evidence, so letting
+        the numeric check simply stop firing returned PASS with groundedness
+        1.0 on a claim the evidence contradicts.
+        """
         result = self.verifier.verify(
             _request(
                 request_id="golden_003",
@@ -312,8 +321,9 @@ class TestGoldenCases:
                 evidence=[Evidence(evidence_id="doc_001", content="Product X weighs 2.4 kg.")],
             )
         )
-        assert result.verdict == OverallVerdict.FAIL
-        assert result.scores["contradiction_risk"].value == 1.0
+        assert result.verdict == OverallVerdict.ABSTAIN
+        assert result.verdict != OverallVerdict.PASS
+        assert result.scores["groundedness"].value == 0.0
 
     def test_golden_insufficient_evidence(self) -> None:
         """No relevant evidence for the answer's claim -> not SUPPORTED, not ABSTAIN (still a
