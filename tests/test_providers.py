@@ -563,3 +563,456 @@ class TestRuleBasedProviderEvaluatorIdentity:
         superseded_fingerprint = "18e010748f456723"
 
         assert configuration_fingerprint(RuleBasedProvider()) != superseded_fingerprint
+
+
+class TestEmbeddingProviderQuantityRole:
+    """The numeric rule the embedding adapter applies is the one
+    `SimpleEvidenceMapper` applies, so the two providers cannot disagree about
+    whether a row contradicts a claim.
+
+    What this replaced was issue #6's root cause, still live here after the fix
+    landed in the mapper: it compared `re.findall` lists for equality, which a
+    one-number claim can never satisfy against a row carrying a price, SKU
+    digits, a stock count and a warranty term. Its word overlap ran over raw
+    `str.split`, so Markdown emphasis and a currency symbol held similarity
+    under the gate and masked the comparison -- normalizing the tokenization
+    alone would have activated the bug rather than fixed it.
+
+    The method is pure text, so these run without loading a model. Cases
+    mirror `TestQuantityRoleContradiction` in test_evidence.py.
+    """
+
+    ROW = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+        "supplied by NovaTech Imports, 24-month warranty."
+    )
+    STOCK_ONLY = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - 349 units in stock, "
+        "supplied by NovaTech Imports."
+    )
+    PAGE = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+        "24-month warranty.\n\n"
+        "**Owl Glow Smart Bulb** (SKU OSC-SMH-003) - $101.94, 120 units in stock, "
+        "24-month warranty.\n"
+    )
+
+    def setup_method(self) -> None:
+        from judges.vendor_adapters import EmbeddingProvider
+
+        self.provider = EmbeddingProvider.__new__(EmbeddingProvider)
+
+    @staticmethod
+    def _claim(price: str = "$24.99", stock: str = "349 units", warranty: str = "24-month") -> str:
+        return (
+            f"The Owl Nest Smart Plug (SKU OSC-SMH-001) costs {price}, "
+            f"{stock} in stock, {warranty} warranty."
+        )
+
+    def test_a_price_conflicts_with_a_price_not_with_a_stock_count(self) -> None:
+        assert self.provider._check_numerical_contradiction(self._claim(price="$349"), self.ROW)
+
+    def test_a_stock_only_passage_cannot_decide_a_price(self) -> None:
+        assert not self.provider._check_numerical_contradiction(
+            self._claim(price="$349"), self.STOCK_ONLY
+        )
+
+    def test_a_matching_price_does_not_clear_a_conflicting_warranty(self) -> None:
+        assert self.provider._check_numerical_contradiction(
+            self._claim(warranty="36-month"), self.ROW
+        )
+
+    def test_two_years_and_twenty_four_months_agree(self) -> None:
+        assert not self.provider._check_numerical_contradiction(
+            self._claim(warranty="2-year"), self.ROW
+        )
+
+    def test_a_fully_agreeing_row_is_not_a_contradiction(self) -> None:
+        """The list-equality comparison this replaced reported a contradiction
+        here, against a row that confirms every value the claim states."""
+        assert not self.provider._check_numerical_contradiction(self._claim(), self.ROW)
+
+    def test_counts_in_different_roles_do_not_conflict(self) -> None:
+        assert not self.provider._check_numerical_contradiction(
+            "The report lists 7 invoices for the Owl Nest Smart Plug (SKU OSC-SMH-001).",
+            "**Owl Nest Smart Plug** (SKU OSC-SMH-001) report - 20 units in stock.",
+        )
+
+    def test_a_value_belonging_to_another_product_still_contradicts(self) -> None:
+        assert self.provider._check_numerical_contradiction(self._claim(price="$101.94"), self.PAGE)
+        assert not self.provider._check_numerical_contradiction(
+            "The Owl Glow Smart Bulb (SKU OSC-SMH-003) costs $101.94, "
+            "120 units in stock, 24-month warranty.",
+            self.PAGE,
+        )
+
+    def test_both_providers_reach_the_same_verdict(self) -> None:
+        """The point of sharing the rule: a disagreement here means one path
+        has drifted."""
+        from core.evidence import competing_quantity
+
+        cases = [
+            (self._claim(price="$349"), self.ROW),
+            (self._claim(price="$349"), self.STOCK_ONLY),
+            (self._claim(warranty="36-month"), self.ROW),
+            (self._claim(warranty="2-year"), self.ROW),
+            (self._claim(), self.ROW),
+            (self._claim(price="$101.94"), self.PAGE),
+        ]
+
+        for claim, evidence_text in cases:
+            adapter = self.provider._check_numerical_contradiction(claim, evidence_text)
+            mapper = (
+                competing_quantity(
+                    claim,
+                    evidence_text,
+                    self.provider.NUMERIC_ALIGNMENT_THRESHOLD,
+                )
+                is not None
+            )
+            assert adapter == mapper, claim
+
+
+class TestEmbeddingProviderVerdictWithQuantities:
+    """The embedding provider's *verdict*, not just its numeric helper.
+
+    Its support decision is cosine similarity, so the mapper's quantity guard
+    does not cover it: both providers returned SUPPORTED for a claim carrying a
+    $349 price against a row supplying only the product details and a matching
+    stock count. A deterministic stub pins similarity at 1.0, so the verdict
+    here is decided by the quantity checks rather than by an embedding model.
+    """
+
+    STOCK_ONLY = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - 349 units in stock, "
+        "supplied by NovaTech Imports."
+    )
+    ROW = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, 24-month warranty."
+    )
+
+    def _verdict(self, claim_text: str, evidence_text: str) -> ClaimVerdict | None:
+        import time
+
+        torch = pytest.importorskip("torch")
+        from judges.port import CancellationToken, JudgeRequest
+        from judges.vendor_adapters import EmbeddingProvider
+
+        class _StubModel:
+            def encode(self, text: str, convert_to_tensor: bool = True) -> object:
+                return torch.ones(4)
+
+        provider = EmbeddingProvider()
+        provider._get_model = lambda: _StubModel()  # type: ignore[method-assign]
+
+        result = provider.evaluate(
+            JudgeRequest(
+                claim=Claim(claim_id="claim_001", text=claim_text),
+                evidence=[Evidence(evidence_id="source-1", content=evidence_text)],
+            ),
+            deadline=time.monotonic() + 30,
+            cancellation=CancellationToken(),
+        )
+        return result.verdict
+
+    def test_a_stock_only_row_does_not_support_a_price(self) -> None:
+        assert (
+            self._verdict(
+                "The Owl Nest Smart Plug (SKU OSC-SMH-001) costs $349, 349 units in stock.",
+                self.STOCK_ONLY,
+            )
+            == ClaimVerdict.INSUFFICIENT_EVIDENCE
+        )
+
+    def test_a_row_stating_every_claimed_quantity_supports(self) -> None:
+        assert (
+            self._verdict(
+                "The Owl Nest Smart Plug (SKU OSC-SMH-001) costs $24.99, "
+                "349 units in stock, 24-month warranty.",
+                self.ROW,
+            )
+            == ClaimVerdict.SUPPORTED
+        )
+
+    def test_a_competing_price_contradicts(self) -> None:
+        assert (
+            self._verdict(
+                "The Owl Nest Smart Plug (SKU OSC-SMH-001) costs $349, "
+                "349 units in stock, 24-month warranty.",
+                self.ROW,
+            )
+            == ClaimVerdict.CONTRADICTED
+        )
+
+
+class TestEmbeddingProviderComparabilityVerdicts:
+    """The same unbindable-quantity cases, asserted on the embedding provider's
+    verdict. Its support decision is cosine similarity, so each of these was
+    affirmed or contradicted there independently of the mapper. Similarity is
+    stubbed at 1.0 so the quantity checks decide.
+    """
+
+    SKU = "(SKU OSC-SMH-001)"
+
+    def _verdict(self, claim_text: str, evidence_text: str) -> ClaimVerdict | None:
+        import time
+
+        torch = pytest.importorskip("torch")
+        from judges.port import CancellationToken, JudgeRequest
+        from judges.vendor_adapters import EmbeddingProvider
+
+        class _StubModel:
+            def encode(self, text: str, convert_to_tensor: bool = True) -> object:
+                return torch.ones(4)
+
+        provider = EmbeddingProvider()
+        provider._get_model = lambda: _StubModel()  # type: ignore[method-assign]
+
+        result = provider.evaluate(
+            JudgeRequest(
+                claim=Claim(claim_id="claim_001", text=claim_text),
+                evidence=[Evidence(evidence_id="source-1", content=evidence_text)],
+            ),
+            deadline=time.monotonic() + 30,
+            cancellation=CancellationToken(),
+        )
+        return result.verdict
+
+    def test_swapped_duration_terms_do_not_contradict(self) -> None:
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} has a 24-month warranty.",
+                f"**Owl Nest Smart Plug** {self.SKU}: a warranty that lasts 24 months and "
+                "refunds are accepted for 12 months after warranty registration.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_an_unnamed_duration_term_withholds(self) -> None:
+        assert self._verdict(
+            f"The Owl Nest Smart Plug {self.SKU} has an 8-hour minimum runtime.",
+            f"**Owl Nest Smart Plug** {self.SKU} - 12-hour maximum.",
+        ) not in {ClaimVerdict.CONTRADICTED, ClaimVerdict.SUPPORTED}
+
+    def test_a_range_does_not_contradict_a_value_inside_it(self) -> None:
+        assert (
+            self._verdict(
+                f"Delivery takes 5 days for the Owl Nest Smart Plug {self.SKU}.",
+                f"**Owl Nest Smart Plug** {self.SKU} - delivery takes 5 to 7 days.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_a_historical_price_does_not_confirm_a_current_one(self) -> None:
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} currently costs $24.99.",
+                f"**Owl Nest Smart Plug** {self.SKU} - formerly $24.99, now $29.99.",
+            )
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_an_identifier_conflict_blocks_support(self) -> None:
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} costs $24.99, 349 units in stock, "
+                "24-month warranty.",
+                "**Owl Nest Smart Plug Mini** (SKU OSC-SMH-011) - $24.99, "
+                "349 units in stock, 24-month warranty.",
+            )
+            != ClaimVerdict.SUPPORTED
+        )
+
+
+class TestEmbeddingProviderCitations:
+    """Every cited row must clear the bar the verdict was decided on.
+
+    `support >= 0` also cited rows contributing nothing: a stock-only row
+    scores exactly 0.0 under the quantity guard, so a claim supported by the
+    price row was reported as supported by both. `SimpleEvidenceMapper` already
+    restricted citations this way; the adapter did not.
+    """
+
+    SKU = "(SKU OSC-SMH-001)"
+    PRICE_ROW = f"**Owl Nest Smart Plug** {SKU} - $24.99, 349 units in stock, 24-month warranty."
+    STOCK_ROW = f"**Owl Nest Smart Plug** {SKU} - 349 units in stock."
+
+    def test_only_rows_clearing_the_threshold_are_cited(self) -> None:
+        import time
+
+        torch = pytest.importorskip("torch")
+        from judges.port import CancellationToken, JudgeRequest
+        from judges.vendor_adapters import EmbeddingProvider
+
+        class _StubModel:
+            def encode(self, text: str, convert_to_tensor: bool = True) -> object:
+                return torch.ones(4)
+
+        provider = EmbeddingProvider()
+        provider._get_model = lambda: _StubModel()  # type: ignore[method-assign]
+
+        result = provider.evaluate(
+            JudgeRequest(
+                claim=Claim(
+                    claim_id="claim_001",
+                    text=f"The Owl Nest Smart Plug {self.SKU} costs $24.99, "
+                    "349 units in stock, 24-month warranty.",
+                ),
+                evidence=[
+                    Evidence(evidence_id="price-row", content=self.PRICE_ROW),
+                    Evidence(evidence_id="stock-row", content=self.STOCK_ROW),
+                ],
+            ),
+            deadline=time.monotonic() + 30,
+            cancellation=CancellationToken(),
+        )
+
+        assert result.verdict == ClaimVerdict.SUPPORTED
+        assert result.evidence_ids == ["price-row"]
+
+
+class TestEmbeddingProviderNumericBypass:
+    """A recognized quantity the evidence does not align with and confirm must
+    block support, whatever the similarity.
+
+    The guard previously stood down below the alignment bar, so "Product X
+    weighs 3.4 kg" against "Product X has a mass of 2.4 kilograms" -- 0.400
+    lexical alignment, 0.852 from the real model -- came back SUPPORTED on a
+    different figure. Similarity is stubbed at the value the real model
+    returns for this pair.
+    """
+
+    def _result(self, claim_text: str, evidence_text: str, similarity: float = 0.852):
+        import math
+        import time
+
+        torch = pytest.importorskip("torch")
+        from judges.port import CancellationToken, JudgeRequest
+        from judges.vendor_adapters import EmbeddingProvider
+
+        first = torch.tensor([1.0, 0.0])
+        second = torch.tensor([similarity, math.sqrt(max(0.0, 1 - similarity * similarity))])
+
+        class _StubModel:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def encode(self, text: str, convert_to_tensor: bool = True) -> object:
+                self.calls += 1
+                return first if self.calls == 1 else second
+
+        provider = EmbeddingProvider()
+        provider._get_model = lambda: _StubModel()  # type: ignore[method-assign]
+
+        return provider.evaluate(
+            JudgeRequest(
+                claim=Claim(claim_id="claim_001", text=claim_text),
+                evidence=[Evidence(evidence_id="source-1", content=evidence_text)],
+            ),
+            deadline=time.monotonic() + 30,
+            cancellation=CancellationToken(),
+        )
+
+    def test_a_paraphrased_numeric_mismatch_is_ambiguous_with_no_citations(self) -> None:
+        result = self._result("Product X weighs 3.4 kg.", "Product X has a mass of 2.4 kilograms.")
+
+        assert result.verdict == ClaimVerdict.INSUFFICIENT_EVIDENCE
+        assert result.evidence_ids == []
+
+    def test_a_paraphrase_without_a_quantity_is_still_supported(self) -> None:
+        """The exemption survives for claims that assert no figure."""
+        result = self._result("Product X is lightweight.", "Product X has a low mass.")
+
+        assert result.verdict == ClaimVerdict.SUPPORTED
+
+
+class TestQuantityRuleProviderIdentity:
+    """Both providers run the shared quantity rule, so a change to which values
+    compete changes both evaluators. Neither fingerprint moved on its own: the
+    rule-based verdict on a catalog price went from SUPPORTED to CONTRADICTED
+    while both identities stayed as they were at 08ed516, which would have let
+    earlier qualification records vouch for the revised evaluator.
+    """
+
+    SUPERSEDED_RULE_BASED = "3151f9da7371f4f7"
+    SUPERSEDED_EMBEDDING = "c7881b5e12e3dd52"
+
+    def test_both_providers_expose_the_rule_revision(self) -> None:
+        from core.evidence import QUANTITY_RULE_REVISION, SimpleEvidenceMapper
+        from judges.vendor_adapters import EmbeddingProvider
+
+        rule_based = RuleBasedProvider()
+        embedding = EmbeddingProvider()
+
+        assert rule_based.evidence_algorithm_revision == SimpleEvidenceMapper.ALGORITHM_REVISION
+        assert embedding.quantity_rule_revision == QUANTITY_RULE_REVISION
+        assert "quantity_rule_revision" in vars(embedding)
+
+    def test_both_identities_differ_from_the_superseded_rule(self) -> None:
+        from core.provider_identity import configuration_fingerprint
+        from judges.vendor_adapters import EmbeddingProvider
+
+        assert configuration_fingerprint(RuleBasedProvider()) != self.SUPERSEDED_RULE_BASED
+        assert configuration_fingerprint(EmbeddingProvider()) != self.SUPERSEDED_EMBEDDING
+
+
+class TestEmbeddingProviderThresholdBoundary:
+    """A detected contradiction must not fall through to support.
+
+    The contradiction branch tested `similarity > support_threshold` while the
+    support branch tested `>=`, so a similarity exactly at the threshold
+    skipped the contradiction and was reported SUPPORTED. The stub's cosine is
+    not exactly 0.7 in float32, so the threshold is set to the value the stub
+    actually produces -- otherwise the boundary is never reached and the test
+    passes under either comparison.
+    """
+
+    SKU = "(SKU OSC-SMH-001)"
+    ROW = f"**Owl Nest Smart Plug** {SKU} - $24.99, 349 units in stock, 24-month warranty."
+    WRONG_PRICE = (
+        f"The Owl Nest Smart Plug {SKU} costs $349, 349 units in stock, 24-month warranty."
+    )
+
+    def _verdict_at_threshold(self, offset: float) -> ClaimVerdict | None:
+        import math
+        import time
+
+        torch = pytest.importorskip("torch")
+        import torch.nn.functional as F
+
+        from judges.port import CancellationToken, JudgeRequest
+        from judges.vendor_adapters import EmbeddingProvider
+
+        first = torch.tensor([1.0, 0.0])
+        second = torch.tensor([0.7, math.sqrt(0.51)])
+        similarity = F.cosine_similarity(first.unsqueeze(0), second.unsqueeze(0)).item()
+
+        class _StubModel:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def encode(self, text: str, convert_to_tensor: bool = True) -> object:
+                self.calls += 1
+                return first if self.calls == 1 else second
+
+        provider = EmbeddingProvider()
+        provider._get_model = lambda: _StubModel()  # type: ignore[method-assign]
+        provider.support_threshold = similarity + offset
+
+        result = provider.evaluate(
+            JudgeRequest(
+                claim=Claim(claim_id="claim_001", text=self.WRONG_PRICE),
+                evidence=[Evidence(evidence_id="source-1", content=self.ROW)],
+            ),
+            deadline=time.monotonic() + 30,
+            cancellation=CancellationToken(),
+        )
+        return result.verdict
+
+    def test_a_contradiction_at_exactly_the_threshold_is_not_support(self) -> None:
+        assert self._verdict_at_threshold(0.0) == ClaimVerdict.CONTRADICTED
+
+    def test_below_the_threshold_nothing_matches(self) -> None:
+        """Above the similarity, the evidence is not a candidate at all, which
+        is a different answer from support."""
+        assert self._verdict_at_threshold(1e-6) == ClaimVerdict.UNSUPPORTED

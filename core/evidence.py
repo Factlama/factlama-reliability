@@ -1,9 +1,25 @@
-"""Evidence mapping module."""
+"""Evidence mapping and numeric checks shared by the baseline providers.
+
+For the beta, the rule-based and embedding providers can emit
+``NUMERICAL_CONTRADICTION`` only for a price, stock count, or warranty term
+in an aligned catalog row that identifies the product. A numeric mismatch
+in prose withholds support and remains undecided. In the golden case, a
+claim of 3.4 kg against prose stating 2.4 kg now yields an undecided claim
+and an overall ``ABSTAIN`` for the single-claim answer.
+
+Before relaxing a check, identify what would affirm the claim once that
+check is gone. Supporting a numeric claim requires aligned evidence that
+confirms the same value for the same property and entity. An unresolved
+quantity, failed alignment, or a missing or different value blocks support
+from similarity alone. Claims without a quantity still use the provider's
+usual support rules.
+"""
 
 import re
 import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from decimal import Decimal
 
 from schemas.claims import Claim, ClaimVerdict, RationaleCode
 from schemas.evidence import Evidence
@@ -117,15 +133,436 @@ def _content_tokens(text: str) -> set[str]:
     return {token for token in tokens if token and token not in _FUNCTION_WORDS}
 
 
-def _asserted_numbers(text: str) -> set[str]:
-    """Numbers the text actually asserts, as a set.
+# An identifier asserts no quantity. A bare `\d+` sweep over a catalog row
+# harvested the digits of `OSC-WER-009` and `INV-100005`, which is how '007'
+# counted as present while '7' did not, and made any comparison against a row
+# arbitrary. Identifiers stay in `_content_tokens`, so they still establish
+# *which* entity a passage is about; they are removed only before quantities
+# are read off it.
+_EMPHASIS = re.compile(r"[*_`~]")
+_IDENTIFIER = re.compile(r"\b[A-Z]{2,}(?:[-\u2010-\u2015][A-Za-z0-9]+)+\b")
+# Months per unit, so "2 years" and "24 months" are one value rather than two.
+# Only units that convert exactly share a role; days and hours keep their own,
+# because a month is not a fixed number of days.
+_DURATION_MONTHS = {"month": 1, "months": 1, "year": 12, "years": 12}
+# "pounds" is a weight as often as a currency, so it is left out rather
+# than guessed at: "the item weighs 2 pounds" read as a price.
+_CURRENCY_WORDS = r"dollars?|usd|euros?|eur|gbp"
+_COUNT_UNITS = (
+    r"units?|items?|invoices?|orders?|products?|claims?|returns?|"
+    r"customers?|tickets?|shipments?|packages?|reviews?"
+)
+# `in`, `m` and `l` are English words as well as units -- "5 in stock"
+# parsed as 5 inches -- so only the unambiguous spellings are listed.
+_MEASURE_UNITS = r"kg|mg|g|grams?|lbs?|oz|mah|wh|mm|cm|ml|inch(?:es)?"
+# Spellings of one unit must share a role, or "12 inches" and "12 inch"
+# would be two different assertions. Units that do not convert exactly
+# keep separate roles, so grams and kilograms stay apart.
+_MEASURE_ALIASES = {"inches": "inch", "grams": "gram", "gram": "gram", "g": "gram", "lbs": "lb"}
+#: Bumped whenever the shared quantity rule changes which values compete.
+#: Both providers that run it expose this as public state, so
+#: `core.provider_identity.configuration_fingerprint` separates qualification
+#: records and calibration classes made under one revision from another --
+#: without it, the rule-based verdict on a catalog price moved from SUPPORTED
+#: to CONTRADICTED while both fingerprints stayed as they were at 08ed516.
+QUANTITY_RULE_REVISION = "1"
 
-    Source markers are removed first: `【1†L13-L14】` is a pointer to a line
-    range, not a claim that anything equals 1, 13 or 14. A set, not a list,
-    because two texts stating the same facts in a different order do not
-    disagree.
+# One definition of "a number", used by every role. Written once because the
+# roles drifted when written separately: `duration` still rejected thousands
+# separators after the others accepted them, so "1,200 months" matched only
+# "200". The lookbehind stops a match beginning inside a number -- without it
+# "1.5 units" matched "5 units" -- and the sign is part of the value, so -5%
+# is not 5%.
+_NUMBER = r"(?<![\d.,])[-\u2212]?\d[\d,]*(?:\.\d+)?"
+_QUANTITY = re.compile(
+    # The sign must be attached to the symbol: allowing a space between
+    # them read the dash separating a product from its price --
+    # "(SKU ...) - $24.99" -- as a minus, making every catalog price
+    # negative.
+    rf"(?P<sign>[-\u2212]?)(?P<symbol>[$\u20ac\u00a3])\s?(?P<currency>{_NUMBER})"
+    rf"|(?P<currency_value>{_NUMBER})\s*(?P<currency_word>{_CURRENCY_WORDS})\b"
+    rf"|(?P<percent>{_NUMBER})\s*%"
+    rf"|(?P<duration>{_NUMBER})\s*[-\u2010-\u2015]?\s*"
+    rf"(?P<duration_unit>months?|years?|days?|hours?)\b"
+    rf"|(?P<measure>{_NUMBER})\s*(?P<measure_unit>{_MEASURE_UNITS})\b"
+    rf"|(?P<count>{_NUMBER})\s*(?P<count_unit>{_COUNT_UNITS})\b",
+    re.IGNORECASE,
+)
+# A currency is part of the role, never converted: $24.99 and EUR 22.99 are not
+# competing prices, and this evaluator has no rate to compare them with.
+# A decisive numeric verdict comes only from an explicit field form. Binding a
+# value by the words near it failed at every level of strictness: proximity
+# attached a trial period to a warranty, an anchored form let "sold 349 units"
+# stand for a stock count, and binding only the unit or currency left a $12.50
+# shipping fee contradicting a $24.99 price and a 10% restocking fee
+# contradicting a 15% discount. A number outside these forms is not a quantity
+# here, and a claim carrying one cannot be decided at all -- see
+# `unparsed_quantity`.
+#
+# Each form names the catalog or policy field it reads and captures `value`.
+# `qualifier` and the currency become part of the role, because a parts
+# warranty is not a labour warranty and a price in NZD is not a price in USD.
+_QUALIFIER_WORDS = r"parts|labou?r|limited|standard|extended|full|manufacturer(?:'s)?"
+_FEE_KINDS = r"shipping|expedited|restocking|handling|processing|cancellation|late|standard"
+_MONEY = r"(?P<symbol>[$\u20ac\u00a3])"
+_FIELD_FORMS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # A catalog row's price, stated positionally after the SKU with no word
+    # naming it. This is the form the corpus is written in.
+    ("price", re.compile(rf"\)\s*[-\u2010-\u2015]\s*{_MONEY}\s?(?P<value>{_NUMBER})")),
+    # A price named by a verb or noun, with the currency on either side.
+    (
+        "price",
+        re.compile(
+            rf"(?:costs?|priced\s+at|price\s+(?:is|of)|sells?\s+for|retails?\s+for)\s+"
+            rf"(?:(?P<code_before>[A-Za-z]{{3}})\s+)?{_MONEY}?\s?(?P<value>{_NUMBER})"
+            rf"(?:\s*(?P<code>[A-Za-z]{{3}}))?",
+            re.IGNORECASE,
+        ),
+    ),
+    # A price stated with a bare verb. The currency symbol is required, so
+    # this cannot attach to a figure that is not money.
+    (
+        "price",
+        re.compile(rf"\b(?:is|at|for)\s+{_MONEY}\s?(?P<value>{_NUMBER})", re.IGNORECASE),
+    ),
+    # Money or a percentage that is a fee rather than a price.
+    (
+        "fee:{qualifier}",
+        re.compile(
+            rf"{_MONEY}\s?(?P<value>{_NUMBER})\s+(?P<qualifier>{_FEE_KINDS})"
+            rf"\s+(?:fee|charge|cost)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "fee_percent:{qualifier}",
+        re.compile(
+            rf"(?P<value>{_NUMBER})\s*%\s+(?P<qualifier>{_FEE_KINDS})\s+(?:fee|charge)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "discount_percent",
+        re.compile(rf"(?P<value>{_NUMBER})\s*%\s+(?:off|discount)", re.IGNORECASE),
+    ),
+    (
+        "stock",
+        re.compile(rf"(?P<value>{_NUMBER})\s+(?:units?|items?)\s+in\s+stock", re.IGNORECASE),
+    ),
+    # A warranty term. `qualifier` separates a parts warranty from a labour one.
+    (
+        "warranty_months:{qualifier}",
+        re.compile(
+            rf"(?P<value>{_NUMBER})\s*[-\u2010-\u2015]?\s*(?P<unit>months?|years?)\s+"
+            rf"(?:(?P<qualifier>{_QUALIFIER_WORDS})\s+)?(?:warranty|guarantee)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "warranty_months:{qualifier}",
+        re.compile(
+            rf"(?:(?P<qualifier>{_QUALIFIER_WORDS})\s+)?(?:warranty|guarantee)\s+"
+            rf"(?:of|is|lasts?|lasting)\s+(?P<value>{_NUMBER})\s*"
+            rf"[-\u2010-\u2015]?\s*(?P<unit>months?|years?)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "delivery_days",
+        re.compile(
+            rf"(?:delivery|shipping)\s+(?:takes?|is|in|within|period\s+of)\s+"
+            rf"(?P<value>{_NUMBER})\s*[-\u2010-\u2015]?\s*(?:business\s+)?days?",
+            re.IGNORECASE,
+        ),
+    ),
+    # A measurement, named by the verb or the dimension it reports. The
+    # repository's own golden case is "Product X weighs 3.4 kg".
+    (
+        "measure:{qualifier}",
+        re.compile(
+            rf"(?:(?P<qualifier>weighs?|weight|measures?|height|width|length|depth)"
+            rf"(?:\s+(?:is|of))?)\s+(?P<value>{_NUMBER})\s*"
+            rf"(?P<munit>kg|mg|g|grams?|lbs?|oz|mm|cm|ml|inch(?:es)?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "measure:{qualifier}",
+        re.compile(
+            rf"(?P<value>{_NUMBER})\s*(?P<munit>kg|mg|g|grams?|lbs?|oz|mm|cm|ml|inch(?:es)?)"
+            rf"\s+(?P<qualifier>tall|high|wide|long|deep|thick)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "return_window_days",
+        re.compile(
+            rf"(?:returns?|refunds?)\s+(?:are\s+)?(?:accepted\s+)?(?:within|for)\s+"
+            rf"(?P<value>{_NUMBER})\s*[-\u2010-\u2015]?\s*days?",
+            re.IGNORECASE,
+        ),
+    ),
+)
+# A figure the grammar should have read: one carrying a currency, a percentage
+# or a unit the forms know. Treating *any* digit as an unread quantity blocked
+# support for "Company X was founded in 2018" -- a year the evaluator never
+# claimed to check -- and so abstained on every claim containing a number.
+_QUANTITY_SHAPED = re.compile(
+    r"[$\u20ac\u00a3]\s?\d"
+    r"|\d[\d,]*(?:\.\d+)?\s*%"
+    r"|\d[\d,]*(?:\.\d+)?\s*[-\u2010-\u2015]?\s*(?:units?|items?|months?|years?|days?|hours?|"
+    r"kg|mg|g|grams?|lbs?|oz|mah|wh|mm|cm|ml|inch(?:es)?)\b"
+    r"|\b(?:usd|eur|gbp|cad|aud|nzd|jpy|chf|cny|inr|sek|nok|dkk|pln|zar|brl|"
+    r"mxn|sgd|hkd|krw)\s*\d"
+    r"|\d[\d,]*(?:\.\d+)?\s*(?:usd|eur|gbp|cad|aud|nzd|jpy|chf|cny|inr|sek|"
+    r"nok|dkk|pln|zar|brl|mxn|sgd|hkd|krw)\b",
+    re.IGNORECASE,
+)
+
+# A value tied to a past or otherwise displaced point in time is not
+# comparable with one tied to the present: dropping the marker let "349 units
+# in stock last month" support a claim about the current count. Present-tense
+# markers are the default reading and are ignored, so "currently has 349 units
+# in stock" is still comparable -- treating them as displacements made an
+# ordinary claim unverifiable.
+_TEMPORAL_QUALIFIER = re.compile(
+    r"\b(?:last|previous|prior|earlier|former(?:ly)?|then|yesterday|"
+    r"at\s+the\s+time|as\s+of|in\s+\d{4}|since)\b",
+    re.IGNORECASE,
+)
+_TEMPORAL_WINDOW = 24
+_UNIT_MONTHS = {"month": 1, "months": 1, "year": 12, "years": 12}
+
+
+def _singular(word: str) -> str:
+    """Plural spellings of a term share a role."""
+    if word.endswith("ies"):
+        return f"{word[:-3]}y"
+    return word[:-1] if word.endswith("s") and not word.endswith("ss") else word
+
+
+_CURRENCY_CODES = {
+    "$": "usd",
+    "\u20ac": "eur",
+    "\u00a3": "gbp",
+    "dollar": "usd",
+    "dollars": "usd",
+    "usd": "usd",
+    "euro": "eur",
+    "euros": "eur",
+    "eur": "eur",
+    "gbp": "gbp",
+}
+
+
+def _quantity_value(raw: str | Decimal) -> str:
+    """A comparable numeric value.
+
+    Thousands separators and currency symbols are presentation, not magnitude,
+    and a trailing zero is neither. The digits themselves are preserved
+    exactly: formatting to significant figures turned $174.98 into 175 and
+    would have made $24.99 and $25.04 the same price.
     """
-    return set(re.findall(r"\d+(?:\.\d+)?", _CITATION_MARKER.sub(" ", _fold(text))))
+    if isinstance(raw, Decimal):
+        value = raw
+    else:
+        cleaned = re.sub(r"[^\d.\u2212-]", "", raw).replace("\u2212", "-")
+        value = Decimal(cleaned or "0")
+    return format(value.normalize(), "f")
+
+
+# A value stated as part of a range is not that value. "5 to 7 days" read as
+# exactly 7 days, so evidence offering a 5-to-7-day window contradicted a
+# 5-day delivery claim. Number-connector-number is the shape; "24-month" is
+# number-connector-unit and stays a single value.
+# A bound is not the value it bounds. "delivery takes up to 7 days" reduced to
+# exactly 7 days and contradicted a 5-day claim, which the bound permits.
+_BOUND_MARKER = re.compile(
+    r"\b(?:up\s+to|at\s+most|at\s+least|no\s+more\s+than|no\s+less\s+than|"
+    r"not?\s+more\s+than|minimum|maximum|min|max|under|over|below|above|"
+    r"fewer\s+than|less\s+than|more\s+than|starting\s+(?:at|from)|from)\b"
+    # Symbolic bounds are as common as the words in policy text, and
+    # "delivery period of <=7 days" was read as exactly 7 days.
+    r"|[≤≥≲≳<>~≈]",
+    re.IGNORECASE,
+)
+_BOUND_WINDOW = 24
+# A currency code next to the symbol decides the currency, on either side:
+# "$22.99 CAD" read as USD and contradicted a USD price. Only a token that is
+# actually a currency code counts -- matching any three letters made the "for"
+# in "sells for $24.99" a currency, which withheld an exact match. An
+# unrecognized code keeps its own role, so it is simply never compared against
+# another currency rather than being assumed to be one.
+_CURRENCY_TOKENS = frozenset(
+    {
+        "usd",
+        "eur",
+        "gbp",
+        "cad",
+        "aud",
+        "nzd",
+        "jpy",
+        "chf",
+        "cny",
+        "inr",
+        "sek",
+        "nok",
+        "dkk",
+        "pln",
+        "zar",
+        "brl",
+        "mxn",
+        "sgd",
+        "hkd",
+        "krw",
+    }
+)
+_CURRENCY_CODE_BEFORE = re.compile(r"\b([A-Za-z]{3})\s*\Z")
+_CURRENCY_CODE_AFTER = re.compile(r"\A\s*([A-Za-z]{3})\b")
+
+_RANGE_PAIR = re.compile(
+    rf"{_NUMBER}\s*(?:[-\u2010-\u2015]|to|or|and|through|between)\s*{_NUMBER}",
+    re.IGNORECASE,
+)
+
+
+def _base_role(role: str) -> str:
+    """The kind a role belongs to, so every reading of that kind groups
+    together.
+
+    Grouping by unit left a cross-unit swap unguarded: "the warranty lasts 24
+    months and refunds are accepted for 30 days" bound 24 months to refunds
+    and 30 days to the warranty, and because the two sat in different unit
+    groups each looked like the only value of its kind. Grouping by kind means
+    a second duration -- in any unit -- makes neither comparable, and a second
+    price -- in any currency -- does the same, which is what a parser reading
+    nearby words can actually promise.
+    """
+    return role.split(":")[0]
+
+
+def _normalized(text: str) -> str:
+    """The text quantities are read from: identifiers and source markers out,
+    presentation folded. Identifiers stay in `_content_tokens`, which is what
+    decides the entity a passage is about."""
+    without_markers = _IDENTIFIER.sub(" ", _CITATION_MARKER.sub(" ", _fold(text)))
+    # Emphasis is presentation, and the forms are adjacency-sensitive: with it
+    # left in, "priced at **$174.98**" no longer matched the price form that
+    # "priced at $174.98" does. `_normalize_token` already strips it per token.
+    return _EMPHASIS.sub("", without_markers)
+
+
+def _quantity_matches(text: str) -> list[tuple[str, str, tuple[int, int]]]:
+    """`(role, value, span)` for each explicit field form the text states.
+
+    A number no form matches is not a quantity here. That is the whole of the
+    narrowing: these forms are the only path to a decisive numeric verdict.
+    """
+    cleaned = _normalized(text)
+    found: list[tuple[str, str, tuple[int, int]]] = []
+    for template, pattern in _FIELD_FORMS:
+        for match in pattern.finditer(cleaned):
+            groups = match.groupdict()
+            qualifier = _singular((groups.get("qualifier") or "").lower())
+            role = template.format(qualifier=qualifier or "unqualified")
+            value = _quantity_value(match.group("value"))
+            unit = groups.get("unit")
+            if unit is not None:
+                value = _quantity_value(Decimal(value) * _UNIT_MONTHS[unit.lower()])
+            munit = groups.get("munit")
+            if munit is not None:
+                unit_name = munit.lower()
+                role = f"{role}:{_MEASURE_ALIASES.get(unit_name, unit_name)}"
+            if role.startswith(("price", "fee:")):
+                code = (groups.get("code") or groups.get("code_before") or "").lower()
+                symbol = groups.get("symbol")
+                if code in _CURRENCY_TOKENS:
+                    currency = code
+                elif symbol is not None:
+                    currency = _CURRENCY_CODES.get(symbol, "unknown")
+                else:
+                    currency = "unknown"
+                role = f"{role}:{currency}"
+            found.append((role, value, match.span()))
+    # Two forms recognising one figure are not two readings of the field.
+    # "is priced at $174.98" matches both the named form and the bare-verb
+    # one, and counting it twice made the price look unattributable and
+    # withheld support for a claim the row confirms. Longest match wins, so
+    # the more specific form keeps the figure.
+    found.sort(key=lambda item: (item[2][0], item[2][0] - item[2][1]))
+    deduplicated: list[tuple[str, str, tuple[int, int]]] = []
+    for role, value, span in found:
+        if any(start < span[1] and span[0] < end for _, _, (start, end) in deduplicated):
+            continue
+        deduplicated.append((role, value, span))
+    return deduplicated
+
+
+def _asserted_quantities(text: str) -> dict[str, set[str]]:
+    """Quantities the text states, keyed by the role they fill.
+
+    A role is the kind, the unit, and -- for a duration -- the term it
+    measures, so a price, a stock count and a warranty period are three
+    assertions rather than three numbers. Durations convert to months where
+    the conversion is exact, so a 2-year and a 24-month warranty agree.
+
+    This reports everything found. `_comparable_quantities` decides which of
+    it this evaluator can actually compare.
+    """
+    quantities: dict[str, set[str]] = {}
+    for role, value, _ in _quantity_matches(text):
+        quantities.setdefault(role, set()).add(value)
+    return quantities
+
+
+def _comparable_quantities(text: str) -> dict[str, str]:
+    """`role -> value` for the fields this text binds unambiguously.
+
+    A matched form is still set aside where the text does not pin what it
+    states: two readings of one field cannot be attributed by position, a bound
+    or a range is not the value it brackets, a currency this evaluator does not
+    recognize has nothing to compare against, and a value tied to a point in
+    time is not comparable with one tied to another.
+    """
+    matches = _quantity_matches(text)
+    cleaned = _normalized(text)
+    ranges = [match.span() for match in _RANGE_PAIR.finditer(cleaned)]
+    occurrences: dict[str, int] = {}
+    for role, _, _span in matches:
+        base = _base_role(role)
+        occurrences[base] = occurrences.get(base, 0) + 1
+
+    comparable: dict[str, str] = {}
+    for role, value, span in matches:
+        if occurrences[_base_role(role)] > 1:
+            continue
+        if any(start < span[1] and span[0] < end for start, end in ranges):
+            continue
+        if _BOUND_MARKER.search(cleaned, max(0, span[0] - _BOUND_WINDOW), span[1] + _BOUND_WINDOW):
+            continue
+        if _TEMPORAL_QUALIFIER.search(
+            cleaned, max(0, span[0] - _TEMPORAL_WINDOW), span[1] + _TEMPORAL_WINDOW
+        ):
+            continue
+        if role.endswith(":unknown"):
+            continue
+        comparable[role] = value
+    return comparable
+
+
+def unparsed_quantity(claim: str) -> bool:
+    """Whether the claim states a figure no field form accounts for.
+
+    Such a claim cannot be decided either way. "32.50 NZD" is a price this
+    grammar does not read, and leaving it unextracted meant there was nothing
+    to check, so support fell back to similarity and a stock-only row affirmed
+    it.
+    """
+    spans = [span for _, _, span in _quantity_matches(claim)]
+    return any(
+        not any(start <= figure.start() < end for start, end in spans)
+        for figure in _QUANTITY_SHAPED.finditer(_normalized(claim))
+    )
 
 
 # Negation words are deliberately absent from `_FUNCTION_WORDS`: dropping them
@@ -256,6 +693,203 @@ def _polarity_scopes(evidence_text: str) -> list[str]:
             else:
                 scopes.append(scope)
     return scopes
+
+
+def _stated_identifiers(text: str) -> set[str]:
+    """Identifiers the text names, lower-cased.
+
+    A SKU or invoice ID says which entity a passage is about, and a conflicting
+    one says the passage is about a different entity however similar the
+    surrounding words are: a row for OSC-SMH-011 cleared alignment against a
+    claim about OSC-SMH-001 at 0.857 and contradicted it with the wrong
+    product's price.
+    """
+    return {identifier.lower() for identifier in _IDENTIFIER.findall(_fold(text))}
+
+
+def _aligned_passage(claim: str, evidence_text: str) -> tuple[str, float]:
+    """The passage a claim aligns to best, and how much of the claim it covers.
+
+    The same scopes polarity is read from, so one notion of "passage" serves
+    both. Numeric comparison needs it because a quantity belongs to the row
+    that states it: compared against a whole catalog page, a claimed price was
+    checked against every other product's price, stock count and warranty term
+    at once.
+    """
+    claim_tokens = _content_tokens(claim)
+    if not claim_tokens:
+        return "", 0.0
+    claim_identifiers = _stated_identifiers(claim)
+    best, best_overlap = "", 0.0
+    for scope in _polarity_scopes(evidence_text):
+        tokens = _content_tokens(scope)
+        if not tokens:
+            continue
+        scope_identifiers = _stated_identifiers(scope)
+        if claim_identifiers and scope_identifiers and not (claim_identifiers & scope_identifiers):
+            # Both name an entity and they disagree. Word overlap cannot
+            # outvote that: two catalog rows differ by one digit of a SKU and
+            # share every other word.
+            continue
+        overlap = len(claim_tokens & tokens) / len(claim_tokens)
+        if overlap > best_overlap:
+            best, best_overlap = scope, overlap
+    return best, best_overlap
+
+
+# For the beta, a decisive numeric verdict needs the evidence to be an
+# identified catalog row, and the field to be one of that row's three: price,
+# stock count, warranty term. Claims keep every supported form, so an answer
+# reading "The cushion is priced at $174.98" is still checked against its row.
+# Prose evidence leaves a numeric claim ambiguous rather than deciding it:
+# seven rounds of review found every defect in this work in the binding of a
+# value to a property in prose, and the fixes for the last two rounds
+# introduced more defects than the findings did. The catalog row is the one
+# form whose binding is positional rather than inferred, and the one the
+# corpus is written in.
+_CATALOG_FIELDS = ("price", "stock", "warranty_months")
+
+
+def _catalog_row(passage: str) -> bool:
+    """Whether the passage identifies the entity whose fields it states.
+
+    A row naming a SKU binds its values positionally -- the price follows the
+    identifier -- which is what makes the binding checkable rather than
+    inferred from surrounding words.
+    """
+    return bool(_stated_identifiers(passage))
+
+
+def _catalog_quantities(text: str) -> dict[str, str]:
+    """The comparable catalog fields `text` states."""
+    return {
+        role: value
+        for role, value in _comparable_quantities(text).items()
+        if _base_role(role) in _CATALOG_FIELDS
+    }
+
+
+def conflicting_identity(claim: str, evidence_text: str) -> bool:
+    """Whether the evidence names an entity and none of them is the claim's.
+
+    Disqualifies the item from both verdicts, not just the numeric one.
+    Skipping the row in alignment alone left `unstated_quantity` with nothing
+    to check, which the support path read as permission to fall back to word
+    or embedding similarity -- so a row for OSC-SMH-011 affirmed a price for
+    OSC-SMH-001, the claim it had just been disqualified from contradicting.
+    """
+    claim_identifiers = _stated_identifiers(claim)
+    if not claim_identifiers:
+        return False
+    evidence_identifiers = _stated_identifiers(evidence_text)
+    return bool(evidence_identifiers) and not (claim_identifiers & evidence_identifiers)
+
+
+def unstated_quantity(claim: str, evidence_text: str, alignment_threshold: float) -> str | None:
+    """A quantity the claim states that its aligned passage does not confirm.
+
+    Checked for every field, not only the catalog three. Restricting it to
+    catalog rows let word overlap affirm a wrong figure: "Product X weighs
+    3.4 kg" against evidence reading 2.4 kg shares four tokens of five, so
+    with the numeric check gone the verdict came back PASS with groundedness
+    1.0 on a claim the evidence contradicts -- issue #8's shape, reintroduced
+    by the narrowing. Only the decisive *negative* verdict is catalog-gated;
+    support still requires the value to agree.
+
+    Failure to align at `alignment_threshold` is failure to confirm, so a
+    claim stating a recognized quantity is blocked there rather than left to
+    the caller. This function previously returned None in that case, as an
+    exemption for the semantic provider on the grounds that matching without
+    lexical overlap is the capability it exists for. That was a bypass:
+    "Product X weighs 3.4 kg" aligns at 0.400 with "Product X has a mass of
+    2.4 kilograms", so the guard stood down and the model's 0.852 similarity
+    supported a claim stating a different figure.
+
+    The exemption survives where it belongs. A claim asserting no quantity
+    returns None whatever the alignment, so the provider keeps that capability
+    everywhere it is not asserting a number.
+    """
+    # A figure no field form reads cannot be checked against anything, so it
+    # blocks support rather than leaving the decision to similarity.
+    if unparsed_quantity(claim):
+        return "unparsed"
+    claim_quantities = _comparable_quantities(claim)
+    stated = _asserted_quantities(claim)
+    if not stated:
+        return None
+    # A quantity the claim states but this evaluator cannot bind to one
+    # property is unverifiable, so it cannot be supported either.
+    unresolved = sorted(set(stated) - set(claim_quantities))
+    if unresolved:
+        return unresolved[0]
+    if conflicting_identity(claim, evidence_text):
+        return sorted(claim_quantities)[0] if claim_quantities else "identity"
+    passage, overlap = _aligned_passage(claim, evidence_text)
+    if not passage or overlap < alignment_threshold:
+        # Failure to align is failure to confirm. Returning None here was an
+        # exemption for the semantic provider -- matching without lexical
+        # overlap is the capability it exists for -- but it was a bypass for
+        # recognized quantities: "Product X weighs 3.4 kg" aligns at 0.400
+        # with "Product X has a mass of 2.4 kilograms", so the guard stood
+        # down and the embedding model supported the claim at 0.852
+        # similarity, affirming a different figure. A claim stating no
+        # quantity is unaffected, so the provider keeps that capability
+        # everywhere it does not assert a number.
+        return sorted(claim_quantities)[0] if claim_quantities else None
+    passage_quantities = _comparable_quantities(passage)
+    for role in sorted(claim_quantities):
+        passage_value = passage_quantities.get(role)
+        # Absent or different: either way the passage does not state what the
+        # claim states, so it cannot support it. A verbatim policy sentence
+        # states the same term and still supports.
+        if passage_value is None or passage_value != claim_quantities[role]:
+            return role
+    return None
+
+
+def competing_quantity(claim: str, evidence_text: str, alignment_threshold: float) -> str | None:
+    """The role in which `evidence_text` states a value conflicting with
+    `claim`, or None.
+
+    One rule, shared by `SimpleEvidenceMapper` and the embedding adapter, so
+    the two cannot disagree about whether a row contradicts a claim.
+
+    A contradiction requires three things, and dropping any one of them
+    produced a false verdict:
+
+    - An *aligned passage*. The quantity has to come from the row the claim is
+      about. Below `alignment_threshold` the passage is not established as
+      being about this claim, so nothing is concluded -- that is also what
+      stops a comparable value belonging to a different product from counting.
+    - The *same role*. A price conflicts only with a price. A row stating "349
+      units in stock" neither contradicts nor confirms a claimed $349 price,
+      and "7 invoices" does not contradict "20 units in stock".
+    - A *competing value*. A passage stating no quantity in that role is
+      silent rather than contradictory, and the claim is unsupported instead.
+      Only a role the passage does speak to, with no value in common, is a
+      contradiction.
+
+    Every role is checked, so a matching price does not clear a conflicting
+    warranty term: a row reading "$24.99 ... 24-month warranty" contradicts a
+    claim of "$24.99 ... 36-month warranty" on the duration.
+    """
+    claim_quantities = _catalog_quantities(claim)
+    if not claim_quantities:
+        return None
+    passage, overlap = _aligned_passage(claim, evidence_text)
+    if not passage or overlap < alignment_threshold:
+        return None
+    if not _catalog_row(passage):
+        # Prose evidence leaves a numeric claim ambiguous.
+        return None
+    passage_quantities = _catalog_quantities(passage)
+    for role in sorted(claim_quantities):
+        passage_value = passage_quantities.get(role)
+        if passage_value is None:
+            continue
+        if claim_quantities[role] != passage_value:
+            return role
+    return None
 
 
 def _polarity_alignment(claim_tokens: set[str], evidence_text: str) -> tuple[bool | None, float]:
@@ -405,7 +1039,7 @@ class SimpleEvidenceMapper(EvidenceMapper):
     #: derivations (ADR-010): identical thresholds with different derivation
     #: are different evaluators, and scores from the two must not share an
     #: identity.
-    ALGORITHM_REVISION = "2"
+    ALGORITHM_REVISION = "3"
 
     def __init__(
         self,
@@ -591,6 +1225,17 @@ class SimpleEvidenceMapper(EvidenceMapper):
             # the verdict is reached.
             return 0.0, relevance
 
+        # A quantity the aligned passage never states is not supported by it.
+        # Word overlap alone said otherwise: a row supplying only the product
+        # details and a matching stock count marked a claim carrying a $349
+        # price SUPPORTED, because every word of the claim except the price
+        # appeared in the row. Silence on a quantity withholds, the same answer
+        # the numeric check gives it.
+        if conflicting_identity(claim, evidence_text) or unstated_quantity(
+            claim, evidence_text, self.contradiction_threshold
+        ):
+            return 0.0, relevance
+
         # Support is universal: one clause has to establish the whole claim.
         # Sized by document-wide relevance instead, a claim could take its
         # polarity from one sentence and borrow the tokens it was missing from
@@ -631,7 +1276,12 @@ class SimpleEvidenceMapper(EvidenceMapper):
         return min(1.0, max(0.0, confidence))
 
     def _check_numerical_contradiction(self, claim: str, evidence: list[Evidence]) -> str | None:
-        """Check for numerical contradictions between claim and evidence.
+        """The first evidence item stating a value that competes with the claim.
+
+        Delegates to `competing_quantity` so this and the embedding adapter
+        apply one rule rather than two that drift. `contradiction_threshold`
+        is the alignment bar: a passage covering less of the claim than that
+        is not established as being about it.
 
         Args:
             claim: The claim text.
@@ -641,30 +1291,7 @@ class SimpleEvidenceMapper(EvidenceMapper):
             The ID of the first evidence found to numerically contradict the
             claim, or None if none do.
         """
-        claim_numbers = _asserted_numbers(claim)
-        if not claim_numbers:
-            return None
-
         for ev in evidence:
-            ev_text = ev.content or ""
-            evidence_numbers = _asserted_numbers(ev_text)
-            if not evidence_numbers:
-                continue
-
-            claim_words = _content_tokens(claim)
-            ev_words = _content_tokens(ev_text)
-            overlap = claim_words & ev_words
-            similarity = len(overlap) / len(claim_words) if claim_words else 0.0
-
-            # Similar text asserting a number this evidence does not contain is
-            # a contradiction. Comparing the two number *lists* for equality
-            # instead (issue #6) made a catalog row contradict a price it
-            # actually confirmed, because the row also carried a SKU, a stock
-            # count and a warranty term the answer never mentioned. What
-            # matters is whether every number the claim asserts is present,
-            # not whether the two texts happen to list the same quantities in
-            # the same order.
-            if similarity > 0.6 and claim_numbers - evidence_numbers:
+            if competing_quantity(claim, ev.content or "", self.contradiction_threshold):
                 return ev.evidence_id
-
         return None

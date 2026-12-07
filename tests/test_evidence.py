@@ -36,14 +36,24 @@ class TestSimpleEvidenceMapperGoldenCases:
         assert result.verdict == ClaimVerdict.SUPPORTED
         assert "e1" in result.evidence_ids
 
-    def test_numerically_contradicting_evidence_is_contradicted(self) -> None:
+    def test_a_non_catalog_numeric_conflict_is_withheld(self) -> None:
+        """Previously CONTRADICTED. A decisive numeric comparison now needs the
+        evidence to be an identified catalog row stating a price, a stock count
+        or a warranty term; a weight in prose is none of those, so the conflict
+        is reported as undecided rather than resolved.
+
+        This is the beta scope, not a parsing failure: both figures are read
+        correctly and the comparison is simply not made. The catalog form the
+        corpus is written in stays decisive --
+        `TestCatalogFieldRegressions` covers it.
+        """
         mapper = SimpleEvidenceMapper()
         claim = Claim(claim_id="c1", text="Product X weighs 3.4 kg.")
         evidence = [Evidence(evidence_id="e1", content="Product X weighs 2.4 kg.")]
         result = mapper.map_evidence(claim, evidence)
 
-        assert result.verdict == ClaimVerdict.CONTRADICTED
-        assert result.rationale_code == RationaleCode.NUMERICAL_CONTRADICTION
+        assert result.verdict != ClaimVerdict.CONTRADICTED
+        assert result.verdict != ClaimVerdict.SUPPORTED
 
     def test_irrelevant_evidence_is_unsupported(self) -> None:
         mapper = SimpleEvidenceMapper()
@@ -159,10 +169,16 @@ class TestFormattedAnswerSupport:
     def test_a_source_marker_asserts_no_numbers_of_its_own(self) -> None:
         """`【1†L13-L14】` points at a line range. Reading 1, 13 and 14 out of it
         as asserted values is what made a confirming catalog row contradict the
-        price it confirmed."""
-        from core.evidence import _asserted_numbers
+        price it confirmed.
 
-        assert _asserted_numbers("priced at $174.98【1†L13-L14】.") == {"174.98"}
+        Asserted against `_asserted_quantities`, which replaced
+        `_asserted_numbers`: the guarantee belongs to whichever function the
+        numeric check actually reads, not to a helper kept alive by its own
+        test.
+        """
+        from core.evidence import _asserted_quantities
+
+        assert _asserted_quantities("priced at $174.98【1†L13-L14】.") == {"price:usd": {"174.98"}}
 
     def test_negation_words_survive_normalization(self) -> None:
         """`_calculate_support` reads negation to tell agreement from
@@ -789,3 +805,901 @@ class TestCitationSelection:
                 self.AMBIGUOUS if evidence_id == "source-ambiguous" else self.SUPPORTING,
             )
             assert support >= mapper.support_threshold
+
+
+class TestQuantityRoleContradiction:
+    """A numeric contradiction needs an aligned passage stating a competing
+    value for the same entity and the same quantity role.
+
+    Comparing numbers without their role made a claimed $349 price agree with
+    "349 units in stock", let a matching price clear a conflicting warranty
+    term, and made "7 invoices" contradict "20 units in stock". Comparing
+    against a whole page rather than the aligned row checked a claimed price
+    against every other product's. The same rule runs in the embedding
+    adapter; see `TestEmbeddingProviderQuantityRole` in test_providers.py.
+    """
+
+    ROW = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+        "supplied by NovaTech Imports, 24-month warranty."
+    )
+    STOCK_ONLY = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - 349 units in stock, "
+        "supplied by NovaTech Imports."
+    )
+    PAGE = (
+        "# Product Catalog: Smart Home\n\n"
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+        "24-month warranty.\n\n"
+        "**Owl Glow Smart Bulb** (SKU OSC-SMH-003) - $101.94, 120 units in stock, "
+        "24-month warranty.\n"
+    )
+
+    @staticmethod
+    def _claim(price: str = "$24.99", stock: str = "349 units", warranty: str = "24-month") -> str:
+        return (
+            f"The Owl Nest Smart Plug (SKU OSC-SMH-001) costs {price}, "
+            f"{stock} in stock, {warranty} warranty."
+        )
+
+    def _role(self, claim: str, evidence_text: str) -> str | None:
+        from core.evidence import competing_quantity
+
+        return competing_quantity(claim, evidence_text, 0.8)
+
+    def test_a_price_conflicts_with_a_price_not_with_a_stock_count(self) -> None:
+        """$349 contradicts the listed $24.99 even though the row also says
+        349 units in stock. Matching the bare number against any number on the
+        row made the claim agree with the stock count."""
+        assert self._role(self._claim(price="$349"), self.ROW) == "price:usd"
+
+    def test_a_stock_only_passage_cannot_decide_a_price(self) -> None:
+        """Silent on the quantity, so neither contradicting nor confirming:
+        the claim is unsupported instead."""
+        assert self._role(self._claim(price="$349"), self.STOCK_ONLY) is None
+        assert self._role(self._claim(price="$24.99"), self.STOCK_ONLY) is None
+
+    def test_a_matching_price_does_not_clear_a_conflicting_warranty(self) -> None:
+        """Every role is checked. Stopping at the first agreeing number let a
+        correct price vouch for a wrong warranty term."""
+        assert (
+            self._role(self._claim(warranty="36-month"), self.ROW) == "warranty_months:unqualified"
+        )
+
+    def test_two_years_and_twenty_four_months_agree(self) -> None:
+        """Durations convert to months where the conversion is exact, so the
+        same term written two ways is one assertion."""
+        assert self._role(self._claim(warranty="2-year"), self.ROW) is None
+
+    def test_a_fully_agreeing_row_is_not_a_contradiction(self) -> None:
+        """Issue #6's reported case: a row confirming the claim once
+        contradicted it, because the row carried a SKU, a stock count and a
+        warranty term the answer never mentioned."""
+        assert self._role(self._claim(), self.ROW) is None
+
+    def test_counts_in_different_roles_do_not_conflict(self) -> None:
+        """7 invoices and 20 units are different counts."""
+        assert (
+            self._role(
+                "The report lists 7 invoices for the Owl Nest Smart Plug (SKU OSC-SMH-001).",
+                "**Owl Nest Smart Plug** (SKU OSC-SMH-001) report - 20 units in stock.",
+            )
+            is None
+        )
+
+    def test_identifier_digits_are_excluded_from_quantities(self) -> None:
+        """SKU and invoice-ID digits establish which entity a passage is about
+        and must stay in the content tokens, but they assert no quantity: read
+        as values, they made '007' count as present while '7' did not."""
+        from core.evidence import _asserted_quantities, _content_tokens
+
+        row = "**Owl Beat Heart Rate Band** (SKU OSC-WER-009) - $175.62, 418 units in stock."
+        quantities = _asserted_quantities(row)
+
+        assert quantities == {"price:usd": {"175.62"}, "stock": {"418"}}
+        assert "osc-wer-009" in _content_tokens(row)
+
+        invoice = "Invoice INV-100005 (2025-12-04): 5 x Owl Case Laptop Sleeve @ $13.24 each."
+        assert "100005" not in {
+            value for values in _asserted_quantities(invoice).values() for value in values
+        }
+        assert "inv-100005" in _content_tokens(invoice)
+
+    def test_a_value_belonging_to_another_product_still_contradicts(self) -> None:
+        """The quantity has to come from the row the claim names. Against the
+        whole page, $101.94 is a real price -- of a different product -- and
+        comparing page-wide let it stand in for this one's."""
+        assert self._role(self._claim(price="$101.94"), self.PAGE) == "price:usd"
+        assert (
+            self._role(
+                "The Owl Glow Smart Bulb (SKU OSC-SMH-003) costs $101.94, "
+                "120 units in stock, 24-month warranty.",
+                self.PAGE,
+            )
+            is None
+        )
+
+    def test_the_alignment_threshold_is_enforced(self) -> None:
+        """A passage covering too little of the claim is not established as
+        being about it, so nothing is concluded from its quantities."""
+        from core.evidence import _aligned_passage, competing_quantity
+
+        claim = self._claim(price="$349")
+        _, overlap = _aligned_passage(claim, self.ROW)
+
+        assert competing_quantity(claim, self.ROW, overlap + 0.01) is None
+        assert competing_quantity(claim, self.ROW, overlap) == "price:usd"
+
+    def test_prices_are_compared_exactly(self) -> None:
+        """Values are preserved digit for digit. Normalizing to significant
+        figures made $174.98 read as 175, and $24.99 and $25.04 one price."""
+        assert self._role(self._claim(price="$25.04"), self.ROW) == "price:usd"
+        assert self._role(self._claim(price="$25.00"), self.ROW) == "price:usd"
+
+
+class TestQuantityParsing:
+    """What counts as a quantity, and with which value.
+
+    Every case here was found by probing the extractor rather than by a failing
+    test, and each was silent: the role comparison in
+    `TestQuantityRoleContradiction` passed throughout, because a misparsed
+    value still differs from the right one often enough to look correct.
+    """
+
+    def _quantities(self, text: str) -> dict[str, set[str]]:
+        from core.evidence import _asserted_quantities
+
+        return _asserted_quantities(text)
+
+    def test_thousands_separators_are_read_in_every_role(self) -> None:
+        """Only currency accepted them at first, so `20,000mAh` matched just
+        `000mAh` and the battery read as 0."""
+        # The dimension is part of a measurement's role, so this reads as a
+        # battery capacity rather than a bare mAh figure.
+        assert self._quantities("1,200 units in stock") == {"stock": {"1200"}}
+        assert self._quantities("costs $1,299.99") == {"price:usd": {"1299.99"}}
+        assert self._quantities("weighs 1,200 g") == {"measure:weigh:gram": {"1200"}}
+
+    def test_values_are_preserved_digit_for_digit(self) -> None:
+        """Formatting to significant figures turned $174.98 into 175."""
+        assert self._quantities("priced at $174.98") == {"price:usd": {"174.98"}}
+        assert self._quantities("priced at $25.04") == {"price:usd": {"25.04"}}
+        assert self._quantities("priced at $25.00") == {"price:usd": {"25"}}
+
+    def test_units_that_are_also_english_words_are_not_units(self) -> None:
+        """`in` as a unit made "5 in stock" five inches; `pounds` made "weighs
+        2 pounds" a price. A false role is worse than a missing one, because it
+        invents a quantity the text never asserts."""
+        assert self._quantities("5 in stock") == {}
+        assert self._quantities("the item weighs 2 pounds") == {}
+
+    def test_spellings_of_one_unit_share_a_role(self) -> None:
+        """Otherwise "12 inches" and "12 inch" are two assertions that can
+        never agree."""
+        assert self._quantities("12 inches wide") == self._quantities("12 inch wide")
+        assert self._quantities("500 g") == self._quantities("500 grams")
+
+    def test_units_that_do_not_convert_exactly_keep_separate_roles(self) -> None:
+        """Grams and kilograms are not compared, so neither can contradict the
+        other on an assumed conversion. Days and hours stay apart from months
+        for the same reason."""
+        assert set(self._quantities("weighs 3.4 kg")) == {"measure:weigh:kg"}
+        assert set(self._quantities("weighs 3400 g")) == {"measure:weigh:gram"}
+        # A delivery window and a warranty term are different fields, so they
+        # are never compared even though both are periods.
+        assert set(self._quantities("delivery takes 45 days")) == {"delivery_days"}
+        assert set(self._quantities("24-month warranty")) == {"warranty_months:unqualified"}
+
+    def test_years_and_months_do_convert(self) -> None:
+        assert self._quantities("2-year warranty") == self._quantities("24-month warranty")
+        assert self._quantities("warranty of 18 months") == {"warranty_months:unqualified": {"18"}}
+
+    def test_a_rating_is_not_a_quantity(self) -> None:
+        """`IPX7` and `USB-C` assert no measurable value; only the price here
+        does."""
+        assert self._quantities("rated IPX7") == {}
+        assert self._quantities("USB-C cable at $9.60") == {"price:usd": {"9.6"}}
+
+
+class TestQuantityEntityAndRole:
+    """Review findings on which passage a quantity may be read from, and which
+    quantities are comparable at all."""
+
+    CLAIM = (
+        "The Owl Nest Smart Plug (SKU OSC-SMH-001) costs $24.99, 349 units in stock, "
+        "24-month warranty."
+    )
+    WRONG_SKU = (
+        "**Owl Nest Smart Plug Mini** (SKU OSC-SMH-011) - $18.50, 349 units in stock, "
+        "24-month warranty."
+    )
+    RIGHT_SKU = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $18.50, 349 units in stock, 24-month warranty."
+    )
+
+    def _role(self, claim: str, evidence_text: str, threshold: float = 0.8) -> str | None:
+        from core.evidence import competing_quantity
+
+        return competing_quantity(claim, evidence_text, threshold)
+
+    def test_a_conflicting_identifier_disqualifies_the_passage(self) -> None:
+        """Word overlap cannot outvote an explicit entity mismatch. Two catalog
+        rows differ by one digit of a SKU and share every other word, so this
+        row cleared alignment at 0.857 and contradicted the claim with another
+        product's price."""
+        from core.evidence import _aligned_passage
+
+        assert self._role(self.CLAIM, self.WRONG_SKU) is None
+        _, overlap = _aligned_passage(self.CLAIM, self.WRONG_SKU)
+        assert overlap == 0.0
+
+    def test_a_matching_identifier_still_permits_a_contradiction(self) -> None:
+        """The guard must not disqualify the row the claim is actually about."""
+        assert self._role(self.CLAIM, self.RIGHT_SKU) == "price:usd"
+
+    def test_a_passage_naming_no_identifier_is_not_disqualified(self) -> None:
+        """Only a stated conflict disqualifies; silence falls back to word
+        overlap, which here is below the alignment bar."""
+        from core.evidence import _aligned_passage
+
+        row = "**Owl Nest Smart Plug** - $18.50, 349 units in stock, 24-month warranty."
+        _, overlap = _aligned_passage(self.CLAIM, row)
+        assert overlap > 0.0
+
+    def test_durations_measuring_different_terms_do_not_compete(self) -> None:
+        """Both are months; they describe different terms. A 12-month return
+        window contradicted a 24-month warranty claim while the role was just
+        the unit."""
+        assert (
+            self._role(
+                "The Owl Nest Smart Plug (SKU OSC-SMH-001) has a 24-month warranty.",
+                "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - 12-month return policy.",
+            )
+            is None
+        )
+
+    def test_durations_measuring_the_same_term_do_compete(self) -> None:
+        assert (
+            self._role(
+                "The Owl Nest Smart Plug (SKU OSC-SMH-001) has a 24-month warranty.",
+                "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - 12-month warranty.",
+            )
+            == "warranty_months:unqualified"
+        )
+
+    def test_prices_in_different_currencies_do_not_compete(self) -> None:
+        """This evaluator has no conversion rate, so $24.99 and EUR 22.99 are
+        not competing prices. Compared as bare numbers they were."""
+        from core.evidence import _asserted_quantities
+
+        assert set(_asserted_quantities("costs $24.99")) == {"price:usd"}
+        assert set(_asserted_quantities("costs €22.99")) == {"price:eur"}
+        assert (
+            self._role(
+                "The Owl Nest Smart Plug (SKU OSC-SMH-001) costs $24.99 today.",
+                "**Owl Nest Smart Plug** (SKU OSC-SMH-001) costs €22.99 today.",
+            )
+            is None
+        )
+
+    def test_a_claimed_quantity_the_passage_never_states_withholds_support(self) -> None:
+        """The reported verdict, not just the helper: a row supplying only the
+        product details and a matching stock count marked a claim carrying a
+        $349 price SUPPORTED, because every word except the price appeared in
+        the row."""
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        stock_only = (
+            "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - 349 units in stock, "
+            "supplied by NovaTech Imports."
+        )
+        claim = Claim(
+            claim_id="claim_001",
+            text="The Owl Nest Smart Plug (SKU OSC-SMH-001) costs $349, 349 units in stock.",
+        )
+
+        result = mapper.map_evidence(claim, [Evidence(evidence_id="source-1", content=stock_only)])
+
+        assert result.verdict == ClaimVerdict.INSUFFICIENT_EVIDENCE
+        assert result.evidence_ids == []
+
+    def test_a_row_stating_every_claimed_quantity_still_supports(self) -> None:
+        """The guard must not withhold where the row does state the values."""
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        row = (
+            "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+            "24-month warranty."
+        )
+
+        result = mapper.map_evidence(
+            Claim(claim_id="claim_001", text=self.CLAIM),
+            [Evidence(evidence_id="source-1", content=row)],
+        )
+
+        assert result.verdict == ClaimVerdict.SUPPORTED
+
+
+class TestCompleteNumberParsing:
+    """Review finding: the parser read part of a number as the whole value.
+
+    Each of these produced a wrong magnitude, and a wrong magnitude still
+    differs from the right one, so the role tests passed throughout.
+    """
+
+    def _quantities(self, text: str) -> dict[str, set[str]]:
+        from core.evidence import _asserted_quantities
+
+        return _asserted_quantities(text)
+
+    def test_a_thousands_separator_is_not_a_boundary(self) -> None:
+        """`duration` alone still rejected separators after the other roles
+        accepted them, so "1,200 months" matched only "200"."""
+        # A bare period binds to no field, so the separator guarantee is
+        # asserted through the forms that do bind (see
+        # `test_thousands_separators_are_read_in_every_role`).
+        assert self._quantities("1,200 months") == {}
+        assert self._quantities("warranty of 1,200 months") == {
+            "warranty_months:unqualified": {"1200"}
+        }
+
+    def test_a_match_cannot_begin_inside_a_number(self) -> None:
+        """ "1.5 units" matched "5 units" because the count pattern had no
+        fractional part and the engine resumed after the point."""
+        assert self._quantities("1.5 units in stock") == {"stock": {"1.5"}}
+
+    def test_a_sign_is_part_of_the_value(self) -> None:
+        """-5% read as 5%, which is a different adjustment."""
+        assert self._quantities("-5% off") == {"discount_percent": {"-5"}}
+        assert self._quantities("5% off") == {"discount_percent": {"5"}}
+
+    def test_a_misparsed_value_would_have_compared_as_a_conflict(self) -> None:
+        """Why the role tests could not catch these: the wrong magnitude still
+        differs from the right one, so the comparison looked correct."""
+        from core.evidence import competing_quantity
+
+        assert (
+            competing_quantity(
+                "The retention period is 1,200 months for completed orders.",
+                "The retention period is 1,200 months for completed orders.",
+                0.8,
+            )
+            is None
+        )
+
+
+class TestQuantityComparability:
+    """A numeric verdict is decisive only where the passage binds one value to
+    one property. Everything here states a number this evaluator cannot bind,
+    and each case previously produced a wrong verdict rather than a withholding.
+    """
+
+    SKU = "(SKU OSC-SMH-001)"
+
+    def _comparable(self, text: str) -> dict[str, str]:
+        from core.evidence import _comparable_quantities
+
+        return _comparable_quantities(text)
+
+    def _verdict(self, claim: str, evidence_text: str) -> ClaimVerdict:
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        return mapper.map_evidence(
+            Claim(claim_id="claim_001", text=claim),
+            [Evidence(evidence_id="source-1", content=evidence_text)],
+        ).verdict
+
+    def test_two_durations_in_one_unit_cannot_be_attributed(self) -> None:
+        """Position does not bind a period to a term. This sentence assigned 24
+        months to refunds and 12 months to the warranty, inverting both, and
+        contradicted a correct 24-month warranty claim."""
+        text = (
+            "a warranty that lasts 24 months and refunds are accepted for "
+            "12 months after warranty registration"
+        )
+        from core.evidence import _asserted_quantities
+
+        # Neither period binds now: "warranty that lasts 24 months" and
+        # "12 months after warranty registration" are proximity, not explicit
+        # forms, so they share one unqualified role rather than being bound to
+        # the wrong terms in both directions.
+        # Neither period binds now: no field form reads "lasts 24 months" or
+        # "accepted for 12 months", so nothing is extracted rather than being
+        # bound to the wrong terms.
+        assert _asserted_quantities(text) == {}
+        assert self._comparable(text) == {}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} has a 24-month warranty.",
+                f"**Owl Nest Smart Plug** {self.SKU}: {text}.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_a_duration_with_no_term_named_is_not_comparable(self) -> None:
+        """Two periods in the same unit are not known to measure the same
+        thing: an 8-hour minimum runtime contradicted a 12-hour maximum."""
+        assert self._comparable("12-hour maximum") == {}
+        assert self._comparable("8-hour minimum runtime") == {}
+        assert self._verdict(
+            f"The Owl Nest Smart Plug {self.SKU} has an 8-hour minimum runtime.",
+            f"**Owl Nest Smart Plug** {self.SKU} - 12-hour maximum.",
+        ) not in {ClaimVerdict.CONTRADICTED, ClaimVerdict.SUPPORTED}
+
+    def test_a_value_inside_a_range_is_not_that_value(self) -> None:
+        """ "5 to 7 days" read as exactly 7 days, so a 5-to-7-day window
+        contradicted a 5-day delivery claim even though 5 is inside it."""
+        assert self._comparable("delivery takes 5 to 7 days") == {}
+        assert self._comparable("delivery takes 5-7 days") == {}
+        assert (
+            self._verdict(
+                f"Delivery takes 5 days for the Owl Nest Smart Plug {self.SKU}.",
+                f"**Owl Nest Smart Plug** {self.SKU} - delivery takes 5 to 7 days.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_a_number_connected_to_a_unit_is_not_a_range(self) -> None:
+        """The range shape is number-connector-number. "24-month" is
+        number-connector-unit and must stay a single value."""
+        assert self._comparable("24-month warranty") == {"warranty_months:unqualified": "24"}
+
+    def test_two_prices_in_one_role_cannot_be_attributed(self) -> None:
+        """A historical price confirmed a current one: both amounts went into a
+        single set where any shared value cleared the claim."""
+        assert self._comparable("formerly $24.99, now $29.99") == {}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} currently costs $24.99.",
+                f"**Owl Nest Smart Plug** {self.SKU} - formerly $24.99, now $29.99.",
+            )
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_an_unresolved_claim_quantity_withholds_support(self) -> None:
+        """A quantity the claim states but this evaluator cannot bind is
+        unverifiable, so it cannot be supported. Without this the guard had
+        nothing to check and the verdict fell back to similarity."""
+        from core.evidence import unstated_quantity
+
+        assert (
+            unstated_quantity(
+                f"The Owl Nest Smart Plug {self.SKU} has an 8-hour minimum runtime.",
+                f"**Owl Nest Smart Plug** {self.SKU} - 8-hour minimum runtime.",
+                0.8,
+            )
+            is not None
+        )
+
+    def test_an_identifier_conflict_blocks_support_as_well(self) -> None:
+        """Disqualifying the row from the numeric check alone left nothing to
+        check, which the support path read as permission to fall back to
+        similarity -- so the row affirmed a price for the product it had just
+        been disqualified from contradicting."""
+        from core.evidence import conflicting_identity
+
+        claim = (
+            f"The Owl Nest Smart Plug {self.SKU} costs $24.99, 349 units in stock, "
+            "24-month warranty."
+        )
+        wrong_row = (
+            "**Owl Nest Smart Plug Mini** (SKU OSC-SMH-011) - $24.99, 349 units in stock, "
+            "24-month warranty."
+        )
+
+        assert conflicting_identity(claim, wrong_row)
+        assert self._verdict(claim, wrong_row) != ClaimVerdict.SUPPORTED
+
+    def test_a_sign_reads_the_same_either_side_of_the_symbol(self) -> None:
+        """-$12.50 read as positive, so it contradicted the same amount written
+        $-12.50."""
+        # A sign inside the symbol is read; one outside it matches no field
+        # form, so the figure is unparsed and withholds rather than being read
+        # as positive. Either way the two no longer disagree about an amount.
+        from core.evidence import unparsed_quantity
+
+        assert self._comparable("costs $-12.50") == {"price:usd": "-12.5"}
+        assert self._comparable("costs -$12.50") == {}
+        assert unparsed_quantity("costs -$12.50")
+
+    def test_a_separator_dash_is_not_a_minus(self) -> None:
+        """Allowing a space between sign and symbol read the dash separating a
+        product from its price as a minus, making every catalog price
+        negative."""
+        row = f"**Owl Nest Smart Plug** {self.SKU} - $24.99, 349 units in stock, 24-month warranty."
+
+        assert self._comparable(row)["price:usd"] == "24.99"
+
+
+class TestQuantityBindingLimits:
+    """Review findings on bindings the parser cannot promise.
+
+    Each case states a number whose property, bound, or unit this evaluator
+    cannot pin, and each previously produced a decisive verdict.
+    """
+
+    SKU = "(SKU OSC-SMH-001)"
+
+    def _comparable(self, text: str) -> dict[str, str]:
+        from core.evidence import _comparable_quantities
+
+        return _comparable_quantities(text)
+
+    def _verdict(self, claim: str, evidence_text: str) -> ClaimVerdict:
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        return mapper.map_evidence(
+            Claim(claim_id="claim_001", text=claim),
+            [Evidence(evidence_id="source-1", content=evidence_text)],
+        ).verdict
+
+    def test_two_durations_in_different_units_cannot_be_attributed(self) -> None:
+        """Grouping by unit left a cross-unit swap unguarded: this bound 24
+        months to refunds and 30 days to the warranty, and because the two sat
+        in different unit groups each looked like the only value of its kind,
+        so the inverted reading affirmed a 24-month refund claim."""
+        from core.evidence import _asserted_quantities, _base_role
+
+        text = (
+            "the warranty lasts 24 months and refunds are accepted for "
+            "30 days after warranty registration"
+        )
+        roles = _asserted_quantities(text)
+
+        # Each period now binds to the field its own form names, so the two are
+        # read correctly rather than swapped. They are different fields, so
+        # they are never compared with each other either.
+        assert roles == {
+            "warranty_months:unqualified": {"24"},
+            "return_window_days": {"30"},
+        }
+        assert {_base_role(role) for role in roles} == {
+            "warranty_months",
+            "return_window_days",
+        }
+        assert self._comparable(text) == {
+            "warranty_months:unqualified": "24",
+            "return_window_days": "30",
+        }
+        # The claim is false and now reads as a return window, so the correct
+        # verdict is a contradiction rather than the affirmation the swap gave.
+        assert (
+            self._verdict(
+                f"Refunds are accepted for 24 months for the Owl Nest Smart Plug {self.SKU}.",
+                f"**Owl Nest Smart Plug** {self.SKU}: {text}.",
+            )
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_two_prices_in_different_currencies_cannot_be_attributed(self) -> None:
+        """Same grouping bug on the currency side: the two amounts fell into
+        separate currency groups, so a historical price confirmed a current
+        one."""
+        text = "formerly $24.99, now €29.99"
+
+        assert self._comparable(text) == {}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} currently costs $24.99.",
+                f"**Owl Nest Smart Plug** {self.SKU} - {text}.",
+            )
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_a_bound_is_not_the_value_it_bounds(self) -> None:
+        """ "up to 7 days" reduced to exactly 7 and contradicted a 5-day claim,
+        which the bound permits."""
+        assert self._comparable("delivery takes up to 7 days") == {}
+        assert self._comparable("delivery takes at least 7 days") == {}
+        assert (
+            self._verdict(
+                f"Delivery takes 5 days for the Owl Nest Smart Plug {self.SKU}.",
+                f"**Owl Nest Smart Plug** {self.SKU} - delivery takes up to 7 days.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_an_exact_duration_still_compares(self) -> None:
+        """The bound guard must not swallow a plainly stated period."""
+        assert self._comparable("delivery takes 7 days") == {"delivery_days": "7"}
+
+    def test_a_measurement_needs_its_dimension_named(self) -> None:
+        """The same unit measures different things: 14 inches tall contradicted
+        12 inches wide while the role was just the unit."""
+        assert self._comparable("14 inches tall") == {"measure:tall:inch": "14"}
+        assert self._comparable("12 inches wide") == {"measure:wide:inch": "12"}
+        assert self._comparable("12 inches") == {}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} is 14 inches tall.",
+                f"**Owl Nest Smart Plug** {self.SKU} is 12 inches wide.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_a_named_currency_code_wins_over_the_symbol(self) -> None:
+        """ "CAD $22.99" read as USD and contradicted a USD price. A code this
+        evaluator does not know is never comparable rather than assumed."""
+        assert self._comparable("costs CAD $22.99") == {"price:cad": "22.99"}
+        assert self._comparable("costs $22.99 CAD") == {"price:cad": "22.99"}
+        assert self._comparable("costs 24.99 USD") == {"price:usd": "24.99"}
+        # A token that is not a currency code must not be read as one: matching
+        # any three letters made the "for" in "sells for $24.99" a currency and
+        # withheld an exact match.
+        assert self._comparable("sells for $24.99") == {"price:usd": "24.99"}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} costs CAD $22.99.",
+                f"**Owl Nest Smart Plug** {self.SKU} costs 24.99 USD.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_a_catalog_row_remains_fully_comparable(self) -> None:
+        """The narrowing must leave the form C exists for: a price, a stock
+        count and a warranty term, each stated once and plainly."""
+        row = f"**Owl Nest Smart Plug** {self.SKU} - $24.99, 349 units in stock, 24-month warranty."
+
+        assert self._comparable(row) == {
+            "price:usd": "24.99",
+            "stock": "349",
+            "warranty_months:unqualified": "24",
+        }
+
+
+class TestExplicitBindingForms:
+    """Review finding: a value binds to a property only through an explicit
+    form, never through a keyword that happens to be nearby.
+
+    Proximity search bound "an extended trial of 30 days, warranty available"
+    to the warranty, and "sold 349 units" to a stock count. Only the forms
+    catalog and policy text actually use are recognized; anything else leaves
+    the value unresolved.
+    """
+
+    SKU = "(SKU OSC-SMH-001)"
+
+    def _comparable(self, text: str) -> dict[str, str]:
+        from core.evidence import _comparable_quantities
+
+        return _comparable_quantities(text)
+
+    def _verdict(self, claim: str, evidence_text: str) -> ClaimVerdict:
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        return mapper.map_evidence(
+            Claim(claim_id="claim_001", text=claim),
+            [Evidence(evidence_id="source-1", content=evidence_text)],
+        ).verdict
+
+    def test_a_count_needs_its_placement_named(self) -> None:
+        """ "sold 349 units" and "349 units in stock" are different properties of
+        the same unit, and compared as one role the first supported the
+        second."""
+        assert self._comparable("has sold 349 units") == {}
+        assert self._comparable("has 349 units in stock") == {"stock": "349"}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} has 349 units in stock.",
+                f"**Owl Nest Smart Plug** {self.SKU} has sold 349 units.",
+            )
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_a_keyword_after_a_comma_does_not_bind(self) -> None:
+        """The term has to belong to the same phrase. Proximity attached this
+        trial period to the warranty mentioned after the comma."""
+        # No field form reads a trial period, so the figure is not extracted
+        # at all rather than attached to the warranty after the comma.
+        assert self._comparable("has an extended trial of 30 days, warranty available") == {}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} has a 30-day warranty.",
+                f"**Owl Nest Smart Plug** {self.SKU} has an extended trial of "
+                "30 days, warranty available.",
+            )
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_a_conjunction_does_not_bind(self) -> None:
+        """ "and" joins two assertions rather than qualifying one, so it is not
+        an allowed intervening word."""
+        assert self._comparable("24 months and refunds are accepted") == {}
+
+    def test_an_adjective_between_value_and_term_still_binds(self) -> None:
+        """The narrowing must not reject the forms real catalog and policy text
+        use."""
+        # The qualifier is part of the role now, so a limited warranty is not
+        # compared against an unqualified one. That is the conservative
+        # reading of "qualifiers must agree", and it means a claim quoting the
+        # policy's "24-month limited warranty" does not compare with a catalog
+        # row's "24-month warranty".
+        assert self._comparable("24-month limited warranty") == {"warranty_months:limited": "24"}
+        assert self._comparable("24-month warranty") == {"warranty_months:unqualified": "24"}
+
+    def test_a_term_before_the_value_binds_through_a_connector(self) -> None:
+        assert self._comparable("delivery takes 7 days") == {"delivery_days": "7"}
+        assert self._comparable("warranty of 24 months") == {"warranty_months:unqualified": "24"}
+
+    def test_a_symbolic_bound_is_recognized(self) -> None:
+        """Only the worded bounds were, so "delivery period of <=7 days" read
+        as exactly 7 days and contradicted a 5-day claim."""
+        assert self._comparable("delivery period of ≤7 days") == {}
+        assert self._comparable("delivery period of <7 days") == {}
+        assert (
+            self._verdict(
+                f"Delivery takes 5 days for the Owl Nest Smart Plug {self.SKU}.",
+                f"**Owl Nest Smart Plug** {self.SKU} - delivery period of ≤7 days.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_a_trailing_currency_code_is_read(self) -> None:
+        """Only a prefix was, so "$22.99 CAD" read as USD and contradicted a
+        USD price."""
+        assert self._comparable("costs $22.99 CAD") == {"price:cad": "22.99"}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} costs $22.99 CAD.",
+                f"**Owl Nest Smart Plug** {self.SKU} costs 24.99 USD.",
+            )
+            != ClaimVerdict.CONTRADICTED
+        )
+
+    def test_an_ordinary_word_is_not_a_currency_code(self) -> None:
+        """Matching any three letters made "for" a currency, so an exact price
+        match withheld."""
+        assert self._comparable("sells for $24.99") == {"price:usd": "24.99"}
+        assert (
+            self._verdict(
+                f"The Owl Nest Smart Plug {self.SKU} sells for $24.99, 349 units in stock.",
+                f"**Owl Nest Smart Plug** {self.SKU} sells for $24.99, 349 units in stock.",
+            )
+            == ClaimVerdict.SUPPORTED
+        )
+
+
+class TestCatalogFieldRegressions:
+    """The beta scope: a decisive numeric verdict needs the evidence to be an
+    identified catalog row, and the field to be one of that row's three --
+    price, stock count, warranty term.
+
+    Claims keep every supported form, so an answer reading "is priced at
+    $174.98" is still checked against its row. Prose evidence leaves a numeric
+    claim ambiguous rather than deciding it, and -- the part that is not
+    merely a narrowing -- it must not *support* it either: the claim and a row
+    stating a different figure differ by one token, so dropping the numeric
+    check returned PASS with groundedness 1.0 on a contradicted claim.
+
+    The two pages here are the real Owl catalog pages, read at the deployed
+    rule-based thresholds rather than the mapper's own defaults.
+    """
+
+    SMART_HOME = (
+        "# Product Catalog: Smart Home\n\n"
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, "
+        "supplied by NovaTech Imports, 24-month warranty.\n\n"
+        "**Owl Eye Security Camera** (SKU OSC-SMH-002) - $35.71, 120 units in stock, "
+        "supplied by SmartHome Dynamics Ltd., 24-month warranty.\n\n"
+        "**Owl Glow Smart Bulb** (SKU OSC-SMH-003) - $101.94, 210 units in stock, "
+        "supplied by SmartHome Dynamics Ltd., 24-month warranty.\n"
+    )
+    WEARABLES = (
+        "# Product Catalog: Wearables\n\n"
+        "**Owl Beat Heart Rate Band** (SKU OSC-WER-009) - $175.62, 418 units in stock, "
+        "supplied by FitTech Wearables Co., 24-month warranty.\n\n"
+        "**Owl Glow LED Fitness Band** (SKU OSC-WER-010) - $191.71, 270 units in stock, "
+        "supplied by FitTech Wearables Co., 24-month warranty.\n"
+    )
+    ROW = (
+        "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - $24.99, 349 units in stock, 24-month warranty."
+    )
+
+    def _map(self, claim_text: str, evidence_text: str):
+        mapper = SimpleEvidenceMapper(match_threshold=0.7, contradiction_threshold=0.8)
+        return mapper.map_evidence(
+            Claim(claim_id="claim_001", text=claim_text),
+            [Evidence(evidence_id="source-1", content=evidence_text)],
+        )
+
+    def test_a_correct_price_against_its_catalog_page_is_supported(self) -> None:
+        """Prose on the claim side, a catalog page on the evidence side."""
+        for claim, page in (
+            ("The Owl Nest Smart Plug (SKU OSC-SMH-001) is priced at $24.99.", self.SMART_HOME),
+            (
+                "The Owl Beat Heart Rate Band (SKU OSC-WER-009) is priced at $175.62.",
+                self.WEARABLES,
+            ),
+        ):
+            assert self._map(claim, page).verdict == ClaimVerdict.SUPPORTED, claim
+
+    def test_a_wrong_price_against_its_catalog_page_withholds(self) -> None:
+        """At the deployed thresholds a page-wide claim does not clear the
+        alignment bar, so the wrong price is undecided rather than affirmed.
+        What matters is that it is never SUPPORTED."""
+        for claim, page in (
+            ("The Owl Nest Smart Plug (SKU OSC-SMH-001) is priced at $34.99.", self.SMART_HOME),
+            (
+                "The Owl Beat Heart Rate Band (SKU OSC-WER-009) is priced at $19.99.",
+                self.WEARABLES,
+            ),
+        ):
+            result = self._map(claim, page)
+            assert result.verdict != ClaimVerdict.SUPPORTED, claim
+            assert result.evidence_ids == [], claim
+
+    def test_a_wrong_price_on_an_aligned_row_is_contradicted(self) -> None:
+        """A single row clears the alignment bar, so the catalog case stays
+        decisive and `NUMERICAL_CONTRADICTION` remains reachable."""
+        result = self._map(
+            "The Owl Nest Smart Plug (SKU OSC-SMH-001) is $349, 349 units in stock, "
+            "24-month warranty.",
+            self.ROW,
+        )
+
+        assert result.verdict == ClaimVerdict.CONTRADICTED
+        assert result.rationale_code == RationaleCode.NUMERICAL_CONTRADICTION
+        assert result.evidence_ids == ["source-1"]
+
+    def test_an_agreeing_row_supports_every_field(self) -> None:
+        result = self._map(
+            "The Owl Nest Smart Plug (SKU OSC-SMH-001) is $24.99, 349 units in stock, "
+            "24-month warranty.",
+            self.ROW,
+        )
+
+        assert result.verdict == ClaimVerdict.SUPPORTED
+
+    def test_a_quantity_the_evidence_does_not_state_cannot_gain_support(self) -> None:
+        """The pin: an unsupported quantity must not be affirmed by wording.
+        Both the stock-only row and the differing weight share nearly every
+        token with their claim."""
+        stock_only = "**Owl Nest Smart Plug** (SKU OSC-SMH-001) - 349 units in stock."
+        price_claim = "The Owl Nest Smart Plug (SKU OSC-SMH-001) is $349, 349 units in stock."
+
+        assert self._map(price_claim, stock_only).verdict != ClaimVerdict.SUPPORTED
+        assert (
+            self._map("Product X weighs 3.4 kg.", "Product X weighs 2.4 kg.").verdict
+            != ClaimVerdict.SUPPORTED
+        )
+
+    def test_a_paraphrased_numeric_mismatch_is_ambiguous(self) -> None:
+        """Failure to align is failure to confirm.
+
+        This claim aligns at 0.400 with its evidence -- "weighs 3.4 kg" against
+        "has a mass of 2.4 kilograms" -- so the numeric guard used to stand
+        down, on the grounds that matching without lexical overlap is what the
+        semantic provider exists for. That exemption was a bypass: the real
+        embedding model returns 0.852 similarity here and supported a claim
+        stating a different figure. A claim asserting no quantity keeps the
+        exemption; one asserting a recognized quantity does not.
+        """
+        from core.evidence import _aligned_passage, unstated_quantity
+
+        claim = "Product X weighs 3.4 kg."
+        evidence_text = "Product X has a mass of 2.4 kilograms."
+        _, overlap = _aligned_passage(claim, evidence_text)
+
+        assert overlap < 0.8
+        assert unstated_quantity(claim, evidence_text, 0.8) is not None
+
+        result = self._map(claim, evidence_text)
+        assert result.verdict != ClaimVerdict.SUPPORTED
+        assert result.evidence_ids == []
+
+    def test_a_claim_without_a_quantity_keeps_the_semantic_exemption(self) -> None:
+        """The guard must not block a paraphrase that asserts no figure, which
+        is the matching the semantic provider is for."""
+        from core.evidence import unstated_quantity
+
+        assert (
+            unstated_quantity("Product X is lightweight.", "Product X has a low mass.", 0.8) is None
+        )
+
+    def test_years_and_identifiers_follow_their_existing_paths(self) -> None:
+        """A year in prose is not a quantity this evaluator reads, and an
+        identifier is not a quantity at all. Treating either as an unread
+        amount abstained on every claim containing a number."""
+        from core.evidence import unparsed_quantity
+
+        assert not unparsed_quantity("Company X was founded in 2018.")
+        assert not unparsed_quantity("RT-0011 Owl Case Phone Case was denied.")
+        assert (
+            self._map("Company X was founded in 2018.", "Company X was founded in 2018.").verdict
+            == ClaimVerdict.SUPPORTED
+        )
