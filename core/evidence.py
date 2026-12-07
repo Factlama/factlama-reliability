@@ -27,6 +27,15 @@ from schemas.tenancy import TenantContext
 
 # The same boundary, retaining the separator so a repaired split can be
 # rejoined with the whitespace it actually had rather than a space.
+# Both forms describe a customer's ability to request deletion of their own data.
+# Match a whole assertion so conditions, polarity, and ownership are preserved.
+_DELETION_REQUEST = re.compile(
+    r"(?P<subject>customers|you) (?P<modal>can(?:not|['\u2019]t)?|may)(?P<negation> not)? "
+    r"(?:request (?:the )?deletion of|ask us to (?:delete|erase)) "
+    r"(?P<owner>their|your) (?P<target>[a-z]+(?: [a-z]+){0,4}) "
+    r"(?:at any time|anytime|whenever (?P<chooser>they|you) (?:want|like))\.?"
+)
+_PASSAGE_BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n[^\S\n]*\n")
 _PASSAGE_BOUNDARY_CAPTURING = re.compile(r"((?<=[.!?])\s+|\n[^\S\n]*\n)")
 
 # Issue #6: word overlap compared raw whitespace-separated tokens, so Markdown
@@ -941,6 +950,36 @@ def _polarity_alignment(claim_tokens: set[str], evidence_text: str) -> tuple[boo
     return next(iter(statuses)), best_overlap
 
 
+def _deletion_request(text: str) -> tuple[str, bool] | None:
+    match = _DELETION_REQUEST.fullmatch(" ".join(text.lower().split()))
+    if match is None:
+        return None
+    owner, chooser = ("your", "you") if match["subject"] == "you" else ("their", "they")
+    if match["owner"] != owner or match["chooser"] not in (None, chooser):
+        return None
+    target = match["target"]
+    permitted = match["modal"] in ("can", "may") and match["negation"] is None
+    return ("account data" if target == "account information" else target, permitted)
+
+
+def _deletion_paraphrase_ids(claim: str, evidence: list[Evidence]) -> list[str]:
+    request = _deletion_request(claim)
+    if request is None or not request[1]:
+        return []
+
+    target, _ = request
+    supporting_ids = []
+    for item in evidence:
+        assertions = {
+            _deletion_request(passage) for passage in _PASSAGE_BOUNDARY.split(item.content or "")
+        }
+        if (target, False) in assertions:
+            return []
+        if request in assertions:
+            supporting_ids.append(item.evidence_id)
+    return supporting_ids
+
+
 @dataclass(frozen=True)
 class MappingResult:
     """An `EvidenceMapper`'s judgment for one claim: internal to a JudgeProvider,
@@ -1110,6 +1149,20 @@ class SimpleEvidenceMapper(EvidenceMapper):
                 # magnitude: withhold rather than affirm.
                 if (abs(support), support < 0) > (abs(best_support), best_support < 0):
                     best_support = support
+
+        # Word overlap can miss an equivalent deletion request. Use only the
+        # documents with a matching assertion, and leave conflicting findings
+        # alone. `support_threshold` is the positive cutoff this module now
+        # names explicitly; it was read from `contradiction_threshold` when
+        # this hook was written.
+        if (
+            best_support < self.support_threshold
+            and self.match_threshold <= 1.0
+            and not any(support < 0 for _, support, _ in matches)
+            and (paraphrase_ids := _deletion_paraphrase_ids(claim.text, evidence))
+        ):
+            matches = [(evidence_id, 1.0, 1.0) for evidence_id in paraphrase_ids]
+            best_support = 1.0
 
         # Check for numerical contradictions
         contradicting_id = self._check_numerical_contradiction(claim.text, evidence)

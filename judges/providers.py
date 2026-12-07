@@ -161,6 +161,8 @@ class RuleBasedProvider(JudgeProvider):
         from core.evidence import SimpleEvidenceMapper
 
         self.evidence_algorithm_revision = SimpleEvidenceMapper.ALGORITHM_REVISION
+        # Keep attempts made with the new evidence rules in a distinct calibration class.
+        self.evidence_rules_version = "2"
 
     @property
     def name(self) -> str:
