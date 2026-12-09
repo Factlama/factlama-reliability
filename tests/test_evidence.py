@@ -1978,13 +1978,19 @@ class TestStatementsAboutTheSuppliedMaterial:
         assert result.rationale_code == RationaleCode.AMBIGUOUS_EVIDENCE
 
     def test_another_products_row_cannot_deny_the_absence(self) -> None:
-        """OSC-SMH-009's row carries a price, but the claim is about -011,
-        and the catalog really does not price -011."""
+        """OSC-SMH-009's row carries a price, but the claim is about -011.
+
+        It must not contradict. Nor is it grounds to affirm: no supplied
+        passage is bound to -011, so what the catalog says about -011 was
+        never read. Withholding is the honest answer to a scope that cannot
+        be checked -- an earlier revision affirmed here, which made a claim
+        true on the strength of material about a different product.
+        """
         result = self._map(
             "The supplied catalog does not list a price for OSC-SMH-011.", [self.CATALOG]
         )
 
-        assert result.verdict == ClaimVerdict.SUPPORTED
+        assert result.verdict == ClaimVerdict.INSUFFICIENT_EVIDENCE
 
     def test_the_entitys_own_row_still_denies_the_absence(self) -> None:
         plug = Evidence(
@@ -2040,3 +2046,117 @@ class TestStatementsAboutTheSuppliedMaterial:
         assert absence_assertion_field(text) == (True, "price")
         assert self._map(text, [self.CATALOG]).verdict == ClaimVerdict.CONTRADICTED
         assert self._map(text, [self.NO_PRICE]).verdict == ClaimVerdict.SUPPORTED
+
+
+class TestAbsenceDecisivePathIsNarrow:
+    """Review of e38e56a: the first absence check affirmed and denied on
+    evidence it had not established.
+
+    Each case below reproduced a false finding end-to-end. They share one
+    root: asking only "was a price found in any supplied text?" cannot tell
+    an absent price from an unreadable one, nor this document from another,
+    nor this product from its neighbour. The decisive path now needs a
+    single unmodified field whose document and product are both established.
+    """
+
+    @staticmethod
+    def _map(text: str, contents: list[str]):
+        return SimpleEvidenceMapper().map_evidence(
+            Claim(claim_id="c1", text=text),
+            [Evidence(evidence_id=f"e{i}", content=c) for i, c in enumerate(contents)],
+        )
+
+    ABSENT = "The supplied catalog does not list a price."
+
+    @pytest.mark.parametrize(
+        ("label", "content"),
+        [
+            ("empty", ""),
+            ("a reference carrying no readable content", "See product catalog, 2026 edition."),
+            (
+                "a price written in words",
+                "Owl Beam (SKU OSC-SMH-009) — Price: eighty-five dollars.",
+            ),
+        ],
+    )
+    def test_unreadable_material_cannot_affirm_an_absence(self, label: str, content: str) -> None:
+        """Silence and illegibility are not the same finding. Affirming here
+        reported a *false* claim as supported whenever the price simply was
+        not in a form the grammar reads."""
+        assert self._map(self.ABSENT, [content]).verdict == ClaimVerdict.INSUFFICIENT_EVIDENCE
+
+    def test_a_different_document_cannot_deny_the_claim(self) -> None:
+        """The claim is about what the catalog lists. An invoice carrying a
+        price for the same product does not answer it."""
+        result = self._map(
+            self.ABSENT, ["Invoice 4471: Owl Beam (SKU OSC-SMH-009) billed at $85.54."]
+        )
+
+        assert result.verdict == ClaimVerdict.INSUFFICIENT_EVIDENCE
+
+    def test_a_neighbouring_sku_price_cannot_deny_the_claim(self) -> None:
+        """Two rows in one catalog. The first SKU's price contradicted an
+        absence asserted about the second, because the field was looked for
+        in the whole item rather than in the row bound to the product."""
+        result = self._map(
+            "The supplied catalog does not list a price for OSC-SMH-011.",
+            [
+                "**Owl Beam** (SKU OSC-SMH-009) — $85.54, 259 units in stock. "
+                "**Owl Nest Smart Plug** (SKU OSC-SMH-011) — 14 units in stock."
+            ],
+        )
+
+        assert result.verdict == ClaimVerdict.SUPPORTED
+
+    def test_a_qualified_field_is_not_the_bare_field(self) -> None:
+        """An ordinary price neither confirms nor denies the absence of a
+        *sale* price, so the row must not contradict it."""
+        result = self._map(
+            "The supplied catalog does not list a sale price.",
+            ["**Owl Beam** (SKU OSC-SMH-009) — $85.54, 259 units in stock."],
+        )
+
+        assert result.verdict == ClaimVerdict.INSUFFICIENT_EVIDENCE
+
+    def test_two_fields_at_once_are_not_decided_by_one(self) -> None:
+        """ "a price or stock" was affirmed off a stock-only row because only
+        the first field was checked -- and stock is plainly listed, so the
+        claim is false."""
+        result = self._map(
+            "The supplied catalog does not list a price or stock.",
+            ["**Owl Beam** (SKU OSC-SMH-009) — 259 units in stock."],
+        )
+
+        assert result.verdict == ClaimVerdict.INSUFFICIENT_EVIDENCE
+
+
+class TestUncertaintyClassificationIsWholeClaim:
+    """Review of e38e56a: the pre-dispatch shortcut matched anywhere in the
+    claim, so a sentence that also carried an assertion was classified
+    non-checkable and never dispatched -- the blanket exemption issue #9
+    exists to prevent, arriving through the uncertainty door."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "I can't determine the price, but it has 999 units in stock.",
+            "The catalog says 'I can't determine the price'.",
+        ],
+    )
+    def test_a_claim_carrying_an_assertion_is_still_checkable(self, text: str) -> None:
+        from core.evidence import speaker_uncertainty
+
+        assert speaker_uncertainty(text) is False
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "I can't determine the price from the supplied information.",
+            "I cannot tell whether it is portable.",
+            "We are unable to confirm the stock level.",
+        ],
+    )
+    def test_a_whole_claim_of_uncertainty_is_still_classified(self, text: str) -> None:
+        from core.evidence import speaker_uncertainty
+
+        assert speaker_uncertainty(text) is True

@@ -1002,57 +1002,164 @@ _ABSENCE_TOPIC_FIELDS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+# A coordinator introducing further material means the claim is not purely
+# the speaker's state. Searching anywhere in the sentence classified "I can't
+# determine the price, but it has 999 units in stock" as non-checkable and
+# skipped dispatch entirely, so an explicit stock assertion was never
+# evaluated -- the blanket-exemption failure this issue exists to avoid,
+# arriving through the uncertainty door instead of the absence one.
+_CLAUSE_BREAK = re.compile(
+    r",\s*(?:but|and|although|though|however|yet|so|while|whereas)\b|;",
+    re.IGNORECASE,
+)
+
+
 def speaker_uncertainty(claim: str) -> bool:
-    """Whether the claim reports the speaker's state rather than a fact.
+    """Whether the *whole* claim reports the speaker's state rather than a fact.
 
     Evidence-independent, so every tier reaches the same answer and the
-    claim never needs to be dispatched to one.
+    claim never needs to be dispatched to one. Anchored at the start and
+    refused when another clause follows: quoted uncertainty ("The catalog
+    says 'I can't determine the price'") is an assertion about the catalog,
+    and a sentence that continues into an assertion still carries one.
     """
-    return _SPEAKER_UNCERTAINTY.search(_flatten(claim)) is not None
+    text = _flatten(claim)
+    if _CLAUSE_BREAK.search(text):
+        return False
+    return _SPEAKER_UNCERTAINTY.match(text) is not None
+
+
+# A number the grammar cannot read is still a stated value. Without this,
+# "Price: eighty-five dollars" carried no digit-shaped figure, so the
+# readability guard passed and the absence was affirmed over a stated price.
+_NUMBER_WORD = re.compile(
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million)\b",
+    re.IGNORECASE,
+)
+# What kind of document a passage declares itself to be. A claim about what
+# the *catalog* lists is not answered by an invoice that happens to carry a
+# price for the same product.
+_DOCUMENT_KIND = re.compile(
+    r"\b(catalog(?:ue)?|listing|invoice|receipt|order|quote|quotation|"
+    r"statement|manifest|contract|datasheet)\b",
+    re.IGNORECASE,
+)
+# Words that may stand between the verb and the field name without changing
+# which field is meant. Anything else qualifies it into a different field:
+# a "sale price" is not the price, and a row's ordinary price neither
+# confirms nor denies the absence of one.
+_FIELD_DETERMINERS = frozenset(
+    {
+        "",
+        "a",
+        "an",
+        "the",
+        "any",
+        "its",
+        "their",
+        "this",
+        "that",
+        "for",
+        "of",
+        "on",
+        "in",
+        "to",
+        "and",
+        "or",
+        "nor",
+        "no",
+    }
+)
+
+
+def _absence_document_kind(claim: str) -> str | None:
+    """The kind of document an absence claim is about, when it names one."""
+    match = _DOCUMENT_KIND.search(_flatten(claim))
+    return match.group(1).lower() if match else None
 
 
 def absence_assertion_field(claim: str) -> tuple[bool, str | None]:
     """Whether the claim says the supplied material omits something, and what.
 
-    The field is `None` when the claim is an absence assertion whose topic
-    is outside the fields this tier reads -- an absence of portability, say.
-    That is checkable in principle and undecidable here, which is a
+    The field is `None` whenever the decisive path cannot apply: a topic
+    outside the readable fields, a *qualified* field ("a sale price"), or
+    more than one field at once ("a price or stock"). Each of those is an
+    absence assertion that this tier declines to decide, which is a
     different answer from "not an absence assertion at all".
     """
     match = _ABSENCE_ASSERTION.search(_flatten(claim))
     if match is None:
         return False, None
     topic = match.group("topic")
+    found: list[str] = []
     for field, pattern in _ABSENCE_TOPIC_FIELDS:
-        if pattern.search(topic):
-            return True, field
-    return True, None
+        hit = pattern.search(topic)
+        if hit is None:
+            continue
+        preceding = topic[: hit.start()].strip().rsplit(" ", 1)
+        if preceding[-1].strip(",.;:").lower() not in _FIELD_DETERMINERS:
+            return True, None
+        found.append(field)
+    # Exactly one field, or there is no single thing whose presence decides it.
+    return True, found[0] if len(found) == 1 else None
+
+
+def _scoped_passages(claim: str, evidence_text: str) -> list[str] | None:
+    """The passages that can answer for this claim's document and product.
+
+    `None` when the binding is ambiguous rather than merely absent. A
+    passage naming two products binds its values positionally to neither,
+    so the first price in a two-SKU row must not answer for the second SKU.
+    """
+    claim_kind = _absence_document_kind(claim)
+    claim_identifiers = _stated_identifiers(claim)
+    scoped: list[str] = []
+    for passage in _PASSAGE_BOUNDARY.split(evidence_text):
+        if not passage.strip():
+            continue
+        kinds = {kind.lower() for kind in _DOCUMENT_KIND.findall(passage)}
+        if claim_kind is not None and kinds and claim_kind not in kinds:
+            continue
+        identifiers = _stated_identifiers(passage)
+        if len(identifiers) > 1:
+            return None
+        if claim_identifiers and not (claim_identifiers & identifiers):
+            continue
+        scoped.append(passage)
+    return scoped
 
 
 def evidence_absence_outcome(claim: str, evidence_text: str) -> str | None:
     """How a passage answers a claim that the supplied material omits a field.
 
-    `"contradicted"` when the passage states the field the claim calls
-    absent, `"supported"` when it demonstrably does not, and `None` when
-    this tier cannot tell. Absence is only affirmed when the grammar read
-    every figure in the passage: a price written in a form the field forms
-    do not match would otherwise make "does not list a price" *true* on a
-    row that plainly carries one -- the false-affirmation class issue #8
-    exists to remove.
+    `"contradicted"` when a passage bound to this claim's document and
+    product states the field, `"supported"` when readable passages
+    demonstrably do not, and `None` whenever either the field or the scope
+    cannot be established.
+
+    Absence is affirmed only against material this tier can actually read:
+    a passage whose figures it parsed, carrying no spelled-out number, and
+    stating at least one catalog field -- proof the row was legible rather
+    than merely silent. An empty item, a bare reference and a price written
+    in words all look identical to a check that only asks whether a price
+    was found, and each of them affirmed a false absence.
     """
     is_absence, field = absence_assertion_field(claim)
     if not is_absence or field is None:
         return None
-    # A row for another product cannot deny an absence asserted about this
-    # one. Without this the branch read the first price it found: "the
-    # catalog does not list a price for OSC-SMH-011" was CONTRADICTED by
-    # OSC-SMH-009's row, which is exactly the claim it had been disqualified
-    # from deciding -- and the claim was true.
-    if conflicting_identity(claim, evidence_text):
-        return "supported"
-    if field in {_base_role(role) for role in _comparable_quantities(evidence_text)}:
-        return "contradicted"
-    return None if unparsed_quantity(evidence_text) else "supported"
+    scoped = _scoped_passages(claim, evidence_text)
+    if not scoped:
+        return None
+    for passage in scoped:
+        if field in {_base_role(role) for role in _comparable_quantities(passage)}:
+            return "contradicted"
+    if any(unparsed_quantity(passage) or _NUMBER_WORD.search(passage) for passage in scoped):
+        return None
+    if not any(_catalog_quantities(passage) for passage in scoped):
+        return None
+    return "supported"
 
 
 def unstated_quantity(claim: str, evidence_text: str, alignment_threshold: float) -> str | None:
