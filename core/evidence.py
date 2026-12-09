@@ -938,6 +938,123 @@ def conflicting_identity(claim: str, evidence_text: str) -> bool:
     return bool(evidence_identifiers) and not (claim_identifiers & evidence_identifiers)
 
 
+# --- Statements about the supplied material (issue #9) ---------------------
+#
+# Two sentence shapes look alike and must not share a verdict. "I can't
+# determine the price from the supplied information" reports the speaker's
+# own state: no document can confirm or refute it, for this tier or any
+# other. "The supplied catalog does not list a price" is a claim *about the
+# catalog*, and the catalog is in the request -- so when the catalog does
+# list one, the sentence is false and has to be caught.
+#
+# A phrase list over "does not specify" would exempt both shapes, which is
+# the failure this guards against: an evaluator that cannot be wrong about
+# an absence claim is also unable to catch one. Nothing here exempts a
+# sentence from evaluation; the second shape is routed to a check.
+_APOSTROPHE = re.compile("[\u2018\u2019]")
+
+
+def _flatten(text: str) -> str:
+    """One spelling of the whitespace and apostrophes these patterns read."""
+    return re.sub(r"\s+", " ", _APOSTROPHE.sub("'", text)).strip()
+
+
+_SPEAKER_UNCERTAINTY = re.compile(
+    r"\b(?:i|we)\b(?:'m|'re|\s+am|\s+are)?\s+(?:"
+    r"(?:can't|cannot|can\s+not|unable\s+to|not\s+able\s+to|have\s+no\s+way\s+to)"
+    r"\s+(?:\w+\s+){0,2}?"
+    r"(?:determine|tell|say|know|find|confirm|verify|establish|assess|ascertain)"
+    r"|(?:do\s+not|don't)\s+know"
+    r"|(?:not\s+sure|unsure|uncertain)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Nouns that name the supplied material on their own, and nouns that do so
+# only when a supplied-marker says they are the material in this request.
+# Without that split, "the warranty information does not cover accidental
+# damage" -- a claim about the warranty -- would read as a claim about the
+# document and be checked against the wrong thing.
+_DOCUMENT_NOUN = r"catalog(?:ue)?|documentation|document|evidence|listing|excerpt|passage"
+_MARKED_NOUN = (
+    r"(?:supplied|provided|available|given|attached|included)\s+"
+    r"(?:product\s+)?"
+    r"(?:information|data|material|details|sources?|context|record|text|" + _DOCUMENT_NOUN + r")"
+)
+_STATEMENT_VERB = (
+    r"list|specify|state|mention|include|say|indicate|provide|show|give|"
+    r"contain|report|describe|note|record"
+)
+_ABSENCE_ASSERTION = re.compile(
+    r"\b(?:the\s+|this\s+|these\s+|that\s+)?"
+    r"(?:" + _MARKED_NOUN + r"|" + _DOCUMENT_NOUN + r")\s+"
+    r"(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't)\s+"
+    r"(?:" + _STATEMENT_VERB + r")s?\b"
+    r"(?P<topic>.*)",
+    re.IGNORECASE,
+)
+# Only the fields this tier can actually read off a passage. A topic outside
+# them is undecidable here, and saying so is the honest answer.
+_ABSENCE_TOPIC_FIELDS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("price", re.compile(r"\b(?:price|prices|pricing|cost|costs)\b", re.IGNORECASE)),
+    ("stock", re.compile(r"\b(?:stock|inventory|units|availability)\b", re.IGNORECASE)),
+    ("warranty_months", re.compile(r"\b(?:warranty|warranties|guarantee)\b", re.IGNORECASE)),
+)
+
+
+def speaker_uncertainty(claim: str) -> bool:
+    """Whether the claim reports the speaker's state rather than a fact.
+
+    Evidence-independent, so every tier reaches the same answer and the
+    claim never needs to be dispatched to one.
+    """
+    return _SPEAKER_UNCERTAINTY.search(_flatten(claim)) is not None
+
+
+def absence_assertion_field(claim: str) -> tuple[bool, str | None]:
+    """Whether the claim says the supplied material omits something, and what.
+
+    The field is `None` when the claim is an absence assertion whose topic
+    is outside the fields this tier reads -- an absence of portability, say.
+    That is checkable in principle and undecidable here, which is a
+    different answer from "not an absence assertion at all".
+    """
+    match = _ABSENCE_ASSERTION.search(_flatten(claim))
+    if match is None:
+        return False, None
+    topic = match.group("topic")
+    for field, pattern in _ABSENCE_TOPIC_FIELDS:
+        if pattern.search(topic):
+            return True, field
+    return True, None
+
+
+def evidence_absence_outcome(claim: str, evidence_text: str) -> str | None:
+    """How a passage answers a claim that the supplied material omits a field.
+
+    `"contradicted"` when the passage states the field the claim calls
+    absent, `"supported"` when it demonstrably does not, and `None` when
+    this tier cannot tell. Absence is only affirmed when the grammar read
+    every figure in the passage: a price written in a form the field forms
+    do not match would otherwise make "does not list a price" *true* on a
+    row that plainly carries one -- the false-affirmation class issue #8
+    exists to remove.
+    """
+    is_absence, field = absence_assertion_field(claim)
+    if not is_absence or field is None:
+        return None
+    # A row for another product cannot deny an absence asserted about this
+    # one. Without this the branch read the first price it found: "the
+    # catalog does not list a price for OSC-SMH-011" was CONTRADICTED by
+    # OSC-SMH-009's row, which is exactly the claim it had been disqualified
+    # from deciding -- and the claim was true.
+    if conflicting_identity(claim, evidence_text):
+        return "supported"
+    if field in {_base_role(role) for role in _comparable_quantities(evidence_text)}:
+        return "contradicted"
+    return None if unparsed_quantity(evidence_text) else "supported"
+
+
 def unstated_quantity(claim: str, evidence_text: str, alignment_threshold: float) -> str | None:
     """A quantity the claim states that its aligned passage does not confirm.
 
@@ -1231,7 +1348,7 @@ class SimpleEvidenceMapper(EvidenceMapper):
     #: derivations (ADR-010): identical thresholds with different derivation
     #: are different evaluators, and scores from the two must not share an
     #: identity.
-    ALGORITHM_REVISION = "3"
+    ALGORITHM_REVISION = "4"
 
     def __init__(
         self,
@@ -1283,6 +1400,55 @@ class SimpleEvidenceMapper(EvidenceMapper):
                 confidence=0.5,
                 rationale_code=RationaleCode.NO_EVIDENCE_SUPPLIED,
                 reason="No evidence available for verification",
+            )
+
+        # Issue #9. A report of the speaker's own state is not a claim about
+        # the world, so no passage can bear on it. Word overlap scored it
+        # against the catalog anyway and returned UNSUPPORTED, which put an
+        # honest "I can't tell" into the hallucination numerator.
+        if speaker_uncertainty(claim.text):
+            return MappingResult(
+                verdict=ClaimVerdict.NOT_APPLICABLE,
+                evidence_ids=[],
+                confidence=1.0,
+                rationale_code=RationaleCode.NOT_APPLICABLE_CLAIM_TYPE,
+                reason="Claim reports the speaker's own uncertainty, not a checkable assertion",
+            )
+
+        # Issue #9. A claim that the supplied material omits something is
+        # checkable against that material, and is decided here rather than by
+        # overlap with it -- the sentence shares few words with the passage it
+        # is about, so overlap read every form of it as unsupported whether it
+        # was true or false.
+        is_absence, _ = absence_assertion_field(claim.text)
+        if is_absence:
+            outcomes = [
+                (ev.evidence_id, evidence_absence_outcome(claim.text, ev.content or ""))
+                for ev in evidence
+            ]
+            denied = [eid for eid, outcome in outcomes if outcome == "contradicted"]
+            if denied:
+                return MappingResult(
+                    verdict=ClaimVerdict.CONTRADICTED,
+                    evidence_ids=denied,
+                    confidence=0.9,
+                    rationale_code=RationaleCode.CONTRADICTION_DETECTED,
+                    reason="Supplied evidence states the field the claim calls absent",
+                )
+            if all(outcome == "supported" for _, outcome in outcomes):
+                return MappingResult(
+                    verdict=ClaimVerdict.SUPPORTED,
+                    evidence_ids=[eid for eid, _ in outcomes],
+                    confidence=0.8,
+                    rationale_code=RationaleCode.DIRECT_SUPPORT,
+                    reason="Supplied evidence does not state the field the claim calls absent",
+                )
+            return MappingResult(
+                verdict=ClaimVerdict.INSUFFICIENT_EVIDENCE,
+                evidence_ids=[],
+                confidence=0.5,
+                rationale_code=RationaleCode.AMBIGUOUS_EVIDENCE,
+                reason="Claim is about the supplied material, but its topic is outside this evaluator",
             )
 
         # Find relevant evidence: (evidence_id, support, relevance) per match.

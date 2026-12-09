@@ -11,6 +11,7 @@ from core.evidence import (
     SimpleEvidenceMapper,
     _content_tokens,
     _normalize_token,
+    absence_assertion_field,
 )
 from schemas.claims import Claim, ClaimVerdict, RationaleCode
 from schemas.evidence import Evidence
@@ -1878,3 +1879,164 @@ class TestConflictStopReadsPolarity:
 
         assert result.verdict == ClaimVerdict.CONTRADICTED
         assert result.rationale_code == RationaleCode.NUMERICAL_CONTRADICTION
+
+
+class TestStatementsAboutTheSuppliedMaterial:
+    """Issue #9: a speaker's uncertainty and an assertion about the supplied
+    document look alike and need different verdicts.
+
+    Both shapes used to collapse to `UNSUPPORTED / NO_SUPPORT`, because word
+    overlap scored them against a passage they share almost no words with.
+    An honest "I can't tell" and a false claim about the catalog therefore
+    reported the same thing, and both entered the hallucination numerator.
+
+    The deliberate non-fix is a phrase list over "does not specify": it would
+    exempt both shapes, and an evaluator that cannot be wrong about an
+    absence claim is also unable to catch one.
+    """
+
+    CATALOG = Evidence(
+        evidence_id="catalog-1",
+        content=(
+            "**Owl Beam Smart Projector Light** (SKU OSC-SMH-009) — $85.54, "
+            "259 units in stock, supplied by NovaTech Imports, 24-month warranty."
+        ),
+    )
+    NO_PRICE = Evidence(
+        evidence_id="catalog-2",
+        content=(
+            "**Owl Beam Smart Projector Light** (SKU OSC-SMH-009) — "
+            "259 units in stock, supplied by NovaTech Imports, 24-month warranty."
+        ),
+    )
+
+    @staticmethod
+    def _map(text: str, evidence: list[Evidence]):
+        return SimpleEvidenceMapper().map_evidence(Claim(claim_id="c1", text=text), evidence)
+
+    def test_speaker_uncertainty_is_not_a_checkable_claim(self) -> None:
+        result = self._map(
+            "I can't determine the price from the supplied information.", [self.CATALOG]
+        )
+
+        assert result.verdict == ClaimVerdict.NOT_APPLICABLE
+        assert result.rationale_code == RationaleCode.NOT_APPLICABLE_CLAIM_TYPE
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "I cannot tell whether it is portable.",
+            "I'm unable to verify the warranty.",
+            "We are unable to confirm the stock level.",
+            "I don't know the stock level.",
+            "I am not sure what the price is.",
+            "I\u2019m not sure whether it ships internationally.",
+        ],
+    )
+    def test_each_uncertainty_form_is_non_checkable(self, text: str) -> None:
+        assert self._map(text, [self.CATALOG]).verdict == ClaimVerdict.NOT_APPLICABLE
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # An inability that is not epistemic is an ordinary assertion.
+            "We cannot ship to that address.",
+            "We do not stock that item.",
+            # A first-person *affirmation* must stay checkable.
+            "I can confirm the price is $85.54.",
+        ],
+    )
+    def test_a_first_person_sentence_is_not_automatically_exempt(self, text: str) -> None:
+        assert self._map(text, [self.CATALOG]).verdict != ClaimVerdict.NOT_APPLICABLE
+
+    def test_a_false_claim_about_the_catalog_is_contradicted(self) -> None:
+        """The catalog lists $85.54, so the sentence is false -- not excused
+        and not silently NOT_APPLICABLE."""
+        result = self._map("The supplied catalog does not list a price.", [self.CATALOG])
+
+        assert result.verdict == ClaimVerdict.CONTRADICTED
+        assert result.evidence_ids == ["catalog-1"]
+
+    def test_the_same_claim_is_supported_when_the_catalog_omits_it(self) -> None:
+        """Same sentence, different document: the verdict has to follow the
+        document, which is what proves it is being read as a claim about it."""
+        result = self._map("The supplied catalog does not list a price.", [self.NO_PRICE])
+
+        assert result.verdict == ClaimVerdict.SUPPORTED
+
+    def test_a_topic_outside_the_readable_fields_withholds(self) -> None:
+        """The reported case. The catalog is genuinely silent on portability,
+        but this tier cannot establish that a document omits a property it
+        has no form for, so it withholds instead of affirming."""
+        result = self._map(
+            "the available product information does not specify whether the "
+            "Owl Beam Smart Projector Light is portable",
+            [self.CATALOG],
+        )
+
+        assert result.verdict == ClaimVerdict.INSUFFICIENT_EVIDENCE
+        assert result.rationale_code == RationaleCode.AMBIGUOUS_EVIDENCE
+
+    def test_another_products_row_cannot_deny_the_absence(self) -> None:
+        """OSC-SMH-009's row carries a price, but the claim is about -011,
+        and the catalog really does not price -011."""
+        result = self._map(
+            "The supplied catalog does not list a price for OSC-SMH-011.", [self.CATALOG]
+        )
+
+        assert result.verdict == ClaimVerdict.SUPPORTED
+
+    def test_the_entitys_own_row_still_denies_the_absence(self) -> None:
+        plug = Evidence(
+            evidence_id="catalog-3",
+            content="**Owl Nest Smart Plug** (SKU OSC-SMH-011) — $22.99, 14 units in stock.",
+        )
+        result = self._map(
+            "The supplied catalog does not list a price for OSC-SMH-011.",
+            [self.CATALOG, plug],
+        )
+
+        assert result.verdict == ClaimVerdict.CONTRADICTED
+        assert result.evidence_ids == ["catalog-3"]
+
+    def test_absence_is_not_affirmed_over_a_price_the_grammar_cannot_read(self) -> None:
+        """ "32.50 NZD" is a price no field form matches. Affirming the
+        absence here would make a false claim true on a row that plainly
+        carries a price -- the false-affirmation class issue #8 removes."""
+        row = Evidence(
+            evidence_id="catalog-4",
+            content=(
+                "Owl Beam Smart Projector Light (SKU OSC-SMH-009) — 32.50 NZD, 259 units in stock."
+            ),
+        )
+        result = self._map("The supplied catalog does not list a price.", [row])
+
+        assert result.verdict != ClaimVerdict.SUPPORTED
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # "information" names the supplied material only when a marker
+            # says so. Here it is the warranty's information, and the
+            # sentence is a claim about the warranty.
+            "The warranty information does not cover accidental damage.",
+            "This product does not include a charger.",
+            # A positive statement about the catalog is not an absence claim.
+            "The catalog lists a price of $85.54.",
+        ],
+    )
+    def test_a_negation_about_the_product_is_not_routed_to_the_document_check(
+        self, text: str
+    ) -> None:
+        """The classifier is asserted directly: routing these to the document
+        check would compare them against the wrong thing entirely."""
+        assert absence_assertion_field(text) == (False, None)
+
+    def test_an_absence_claim_is_routed_rather_than_exempted(self) -> None:
+        """The regression criterion that no rule may exempt a sentence on the
+        strength of an absence phrase. The phrase selects a *check*, and that
+        check reaches opposite verdicts on the same sentence."""
+        text = "The supplied catalog does not list a price."
+        assert absence_assertion_field(text) == (True, "price")
+        assert self._map(text, [self.CATALOG]).verdict == ClaimVerdict.CONTRADICTED
+        assert self._map(text, [self.NO_PRICE]).verdict == ClaimVerdict.SUPPORTED

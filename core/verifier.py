@@ -16,7 +16,7 @@ from core.budgets import (
 )
 from core.claims import ClaimExtractor, EnhancedClaimExtractor
 from core.compliance import is_provider_compliant
-from core.evidence import EvidenceMapper, SimpleEvidenceMapper
+from core.evidence import EvidenceMapper, SimpleEvidenceMapper, speaker_uncertainty
 from core.policy import PolicyEngine
 from core.result import VerificationResultBuilder
 from core.routing_profiles import routing_profile_for
@@ -804,6 +804,28 @@ class Verifier:
             request_deadline = min(request_deadline, overall_deadline)
 
         for claim in claims:
+            # Issue #9. A sentence reporting the speaker's own state is not
+            # checkable against evidence by any tier, so it is classified
+            # here rather than dispatched. Leaving it to the provider made
+            # the answer depend on which provider was configured, and spent
+            # a judge call to have the wrong question answered.
+            if speaker_uncertainty(claim.text):
+                verifications.append(
+                    ClaimVerification(
+                        claim_id=claim.claim_id,
+                        verdict=ClaimVerdict.NOT_APPLICABLE,
+                        evidence_ids=[],
+                        rationale_code=RationaleCode.NOT_APPLICABLE_CLAIM_TYPE,
+                        rationale=(
+                            "Claim reports the speaker's own uncertainty, not a checkable assertion"
+                        ),
+                        text_status=TextStatus.AVAILABLE,
+                        text=claim.text,
+                        confidence=1.0,
+                    )
+                )
+                continue
+
             reservation_violation = check_usage_reservation(summarize_usage(attempts))
             if reservation_violation is not None:
                 usage_budget_violation = reservation_violation

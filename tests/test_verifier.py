@@ -913,3 +913,82 @@ class TestConflictingEvidence:
 
         assert verification.verdict == ClaimVerdict.CONTRADICTED
         assert verification.evidence_ids == ["doc_002"]
+
+
+class TestSpeakerUncertaintyIsTierIndependent:
+    """Issue #9: a sentence reporting the speaker's own state is not
+    checkable by *any* tier, so the classification cannot live inside one
+    provider.
+
+    Deciding it in the rule-based mapper alone would make the verdict depend
+    on which provider a deployment selected -- and G11's scope (1) is about
+    to make that selectable. The verifier therefore classifies the claim
+    before dispatch, and this pins that it never reaches the provider.
+    """
+
+    @staticmethod
+    def _evidence() -> list[Evidence]:
+        return [
+            Evidence(
+                evidence_id="catalog-1",
+                content=(
+                    "**Owl Beam Smart Projector Light** (SKU OSC-SMH-009) — $85.54, "
+                    "259 units in stock."
+                ),
+            )
+        ]
+
+    def test_a_provider_that_would_support_it_is_never_asked(self) -> None:
+        """`MockModelProvider` answers SUPPORTED to everything. If the claim
+        were dispatched, that is the verdict that would come back."""
+
+        class RecordingProvider(MockModelProvider):
+            def __init__(self) -> None:
+                super().__init__(default_verdict="SUPPORTED")
+                self.claims_seen: list[str] = []
+
+            def evaluate(self, request, deadline, cancellation):  # type: ignore[no-untyped-def]
+                self.claims_seen.append(request.claim.text)
+                return super().evaluate(request, deadline, cancellation)
+
+        provider = RecordingProvider()
+        result = Verifier(model_provider=provider).verify(
+            _request(
+                question="how much is it",
+                answer="I can't determine the price from the supplied information.",
+                evidence=self._evidence(),
+            )
+        )
+
+        assert [v.verdict for v in result.claims] == [ClaimVerdict.NOT_APPLICABLE]
+        assert provider.claims_seen == []
+
+    def test_a_checkable_claim_in_the_same_answer_still_reaches_the_provider(self) -> None:
+        """The short-circuit must not swallow the assertions beside it --
+        the failure mode a blanket absence exemption would have had."""
+
+        class RecordingProvider(MockModelProvider):
+            def __init__(self) -> None:
+                super().__init__(default_verdict="SUPPORTED")
+                self.claims_seen: list[str] = []
+
+            def evaluate(self, request, deadline, cancellation):  # type: ignore[no-untyped-def]
+                self.claims_seen.append(request.claim.text)
+                return super().evaluate(request, deadline, cancellation)
+
+        provider = RecordingProvider()
+        result = Verifier(model_provider=provider).verify(
+            _request(
+                question="price and stock",
+                answer=(
+                    "I can't determine the price. "
+                    "The Owl Beam Smart Projector Light has 259 units in stock."
+                ),
+                evidence=self._evidence(),
+            )
+        )
+
+        verdicts = [v.verdict for v in result.claims]
+        assert ClaimVerdict.NOT_APPLICABLE in verdicts
+        assert len(provider.claims_seen) == 1
+        assert "259 units in stock" in provider.claims_seen[0]
